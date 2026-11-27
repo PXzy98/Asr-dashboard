@@ -100,6 +100,20 @@ def test_full_pipeline_fake_engine(tmp_path):
     assert not list((tmp_path / "tmp").glob("*.wav"))  # temp cleaned
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("policy,expected_name", [("skip", "talk (1).txt"), ("rename", "talk (1).txt"),
+                                               ("overwrite", "talk.txt")])
+def test_single_file_respects_output_collision_setting(tmp_path, streaming, policy, expected_name):
+    src = make_audio(tmp_path / "talk.wav", 1)
+    cfg = cfg_for(tmp_path, output__streaming=streaming, output__on_existing=policy)
+    existing = tmp_path / "out" / "talk.txt"
+    existing.parent.mkdir()
+    existing.write_text("old transcript", encoding="utf-8")
+    result = Pipeline(cfg, FakeEngine(), use_silero=False).run(TaskRequest(str(src)))
+    assert result.outputs["txt"].name == expected_name
+    assert ("old transcript" in existing.read_text(encoding="utf-8")) == (policy != "overwrite")
+
+
 def test_pipeline_diarization_and_voiceprints(tmp_path):
     src = make_audio(tmp_path / "talk.wav")
     eng = FakeEngine(script=lambda c: " ".join(f"w{i}" for i in range(40)), words=True)
@@ -121,6 +135,15 @@ def test_pipeline_diarization_and_voiceprints(tmp_path):
     assert all(i.embedding for i in r.speakers.values())
     srt = (tmp_path / "out" / "talk.srt").read_text(encoding="utf-8")
     assert "[王五]" in srt and "[SPEAKER_0" in srt
+
+
+def test_capture_temp_and_no_auto_save_settings(tmp_path):
+    src = make_audio(tmp_path / "talk.wav", 1)
+    cfg = cfg_for(tmp_path, app__cleanup_temp=False, output__auto_save=False)
+    result = Pipeline(cfg, FakeEngine(), use_silero=False).run(TaskRequest(str(src)))
+    assert result.result.text and not result.outputs
+    assert not (tmp_path / "out").exists()
+    assert len(list((tmp_path / "tmp").glob("*.wav"))) == 1
 
 
 def test_diarization_failure_is_warning(tmp_path):
@@ -151,6 +174,16 @@ def test_streaming_and_cancel(tmp_path):
 def test_progress_monotonic(tmp_path):
     src = make_audio(tmp_path / "p.wav", 70)
     seen = []
-    Pipeline(cfg_for(tmp_path), FakeEngine(), use_silero=False).run(
+
+    class AligningEngine(FakeEngine):
+        def transcribe(self, chunks, language, context, on_progress, cancel):
+            n = len(chunks)
+            segments = super().transcribe(chunks, language, context,
+                                          lambda i, _, msg: on_progress(i, 2 * n, msg), cancel)
+            on_progress(n + 1, 2 * n, "对齐 1/2")
+            on_progress(2 * n, 2 * n, "对齐 2/2")
+            return segments
+
+    Pipeline(cfg_for(tmp_path), AligningEngine(), use_silero=False).run(
         TaskRequest(str(src)), lambda s, o, d: seen.append(o), CancelToken())
     assert seen == sorted(seen) and seen[-1] == pytest.approx(1.0)

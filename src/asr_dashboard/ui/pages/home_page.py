@@ -164,6 +164,7 @@ class HomePage(Page):
         self.result_ready.emit(out)
 
     def _failed(self, msg: str, tb: str) -> None:
+        self.stage.setText("转录失败")
         error(self, "转录失败", msg[:200], 6000)
         show_error(self, "转录失败", msg, tb)
 

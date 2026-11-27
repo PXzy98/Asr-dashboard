@@ -9,6 +9,7 @@ from asr_dashboard.config.manager import ConfigManager  # noqa: E402
 from asr_dashboard.config.schema import ApiModelConfig  # noqa: E402
 from asr_dashboard.config.secrets import SecretStore, api_key_name  # noqa: E402
 from asr_dashboard.models import Segment, SpeakerInfo, TranscriptionResult  # noqa: E402
+from asr_dashboard.settings_fields import get_dotted, set_dotted  # noqa: E402
 
 
 @pytest.fixture
@@ -59,6 +60,130 @@ def test_qwen_settings_saved_and_reloaded(window, services, tmp_path):
     again = ConfigManager(tmp_path / "config.yaml", services.secrets).config
     assert again.qwen3.max_new_tokens == 2048 and again.qwen3.max_inference_batch_size == 8
     assert again.qwen3.variant == "0.6b" and again.qwen3.aligner.enabled is False and again.qwen3.context == "术语：千问"
+
+
+@pytest.mark.parametrize("section", ["app", "qwen3", "segmentation", "diarization", "voiceprint", "text", "output",
+                                     "batch", "logging"])
+def test_each_settings_field_roundtrips_through_ui(window, services, tmp_path, monkeypatch, section):
+    if section == "logging":
+        monkeypatch.setattr("asr_dashboard.app.setup_logging", lambda cfg: None)
+    form = window.settings.forms[section]
+    values = getattr(services.cfg, section).model_dump(mode="json")
+    for field in form.fields:
+        old = get_dotted(values, field.key)
+        if field.type == "enum":
+            value = next((v for v, _ in field.choices if v != old and v not in field.disabled_choices), old)
+        elif field.type == "bool":
+            value = not old
+        elif field.type in ("int", "float"):
+            value = field.maximum if old != field.maximum else field.minimum
+        elif field.type == "json":
+            value = {"en": ["audit filler"]}
+        elif field.type == "path":
+            value = str(tmp_path / field.key)
+        else:
+            value = "cpu" if field.key == "device" else "audit value"
+        set_dotted(values, field.key, value)
+    form.set_values(values)
+    window.settings.save_section(section)
+    reread = ConfigManager(services.config.path, services.secrets).config
+    assert getattr(reread, section).model_dump(mode="json") == values
+    window.settings.load(reread)
+    assert all(get_dotted(form.values(), f.key) == get_dotted(values, f.key) for f in form.fields)
+
+
+def test_llm_settings_validate_save_and_clear(qtbot, window, services, monkeypatch):
+    import httpx
+
+    from asr_dashboard.config import secrets
+    from asr_dashboard.text import llm_client
+
+    validate = llm_client.validate
+    requests = []
+
+    def response(request):
+        requests.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}]})
+
+    monkeypatch.setattr(llm_client, "validate", lambda url, key, model: validate(
+        url, key, model, transport=httpx.MockTransport(response)))
+    page = window.settings
+    page.llm_url.setText("http://localhost:8543/v1")
+    page.llm_key.setText("settings-audit-test-key")
+    page.llm_model.setText("mock-chat")
+    page.llm_enabled.setChecked(True)
+    page.llm_cleanup.setChecked(False)
+    page.llm_summary.setChecked(True)
+    page.llm_guess.setChecked(True)
+    advanced = {"timeout": 35, "temperature": 0.6, "chunk_chars": 800, "concurrency": 3, "max_change_ratio": 0.3}
+    page.llm_adv.set_values(advanced)
+    page.save_llm()
+
+    qtbot.waitUntil(lambda: services.cfg.llm_active, timeout=5000)
+    cfg = ConfigManager(services.config.path, services.secrets).config
+    assert cfg.llm.json_mode and cfg.llm.tasks.model_dump() == {"cleanup": False, "summary": True, "speaker_guess": True}
+    assert all(getattr(cfg.llm, k) == v for k, v in advanced.items())
+    assert requests[0].url.path == "/v1/chat/completions"
+    assert services.secrets.get(secrets.LLM_KEY) == "settings-audit-test-key"
+    page.clear_llm()
+    assert not services.cfg.llm_active and not services.secrets.get(secrets.LLM_KEY)
+
+
+def test_saved_recognition_language_reaches_open_task_pages(window):
+    form = window.settings.forms["qwen3"]
+    combo = form.widgets["language"]
+    combo.setCurrentIndex(next(i for i in range(combo.count()) if combo.itemData(i) == "en"))
+    window.settings.save_section("qwen3")
+    assert window.home.options.language_code() == "en"
+    assert window.batch.options.language_code() == "en"
+
+
+def test_realtime_settings_save_and_clear(qtbot, window, services):
+    from asr_dashboard.config import secrets
+    from tests.test_realtime import FakeVllmServer
+
+    key = "settings-audit-realtime"
+    url = FakeVllmServer(key=key).start()
+    page = window.settings
+    page.rt_url.setText(url)
+    page.rt_key.setText(key)
+    page.rt_model.setText("Qwen/Qwen3-ASR-0.6B")
+    page.rt_enabled.setChecked(True)
+    page.rt_lang.setCurrentIndex(2)
+    advanced = dict(chunk_ms=160, auto_reconnect=False, max_reconnects=2, refine_after_stop=False,
+                    live_speaker_id=True, source="mixed")
+    page.rt_adv.set_values(advanced)
+    page.save_realtime()
+
+    qtbot.waitUntil(lambda: services.cfg.realtime_active, timeout=7000)
+    cfg = ConfigManager(services.config.path, services.secrets).config
+    assert cfg.realtime.url == url and cfg.realtime.language == "en"
+    assert all(getattr(cfg.realtime, k) == v for k, v in advanced.items())
+    assert window.realtime.source.currentData() == "mixed"
+    assert not window.realtime.refine.isChecked() and window.realtime.live_spk.isChecked()
+    page.clear_realtime()
+    assert not services.cfg.realtime_active and not services.secrets.get(secrets.REALTIME_KEY)
+
+
+def test_glossary_settings_update_and_remove(window, services, monkeypatch):
+    import types
+
+    from asr_dashboard.ui.pages import settings_page
+
+    monkeypatch.setattr(settings_page, "MessageBox", lambda *args: types.SimpleNamespace(exec=lambda: True))
+    page = window.settings
+    page._add_glossary()
+    glossary = services.cfg.glossaries[0]
+    page._show_glossary(0)
+    page.gl_name.setText("Lab meeting")
+    page.gl_desc.setText("Shared notes")
+    page.gl_terms.setPlainText("Qwen\nOttawa")
+    page._save_glossary()
+    updated = services.cfg.glossary(glossary.id)
+    assert updated.name == "Lab meeting" and updated.description == "Shared notes"
+    assert updated.terms == ["Qwen", "Ottawa"]
+    page._del_glossary()
+    assert not services.cfg.glossaries
 
 
 def test_engine_settings_dialog_saves_api_key_outside_yaml(qtbot, services, tmp_path):
@@ -114,6 +239,27 @@ def test_batch_page_scan(window, tmp_path):
     window.batch.scan()
     items = [window.batch.preview.item(i).text() for i in range(window.batch.preview.count())]
     assert [i.replace("\\", "/") for i in items] == ["2.mp3", "10.mp3", "a/1.wav"]
+
+
+def test_batch_defaults_update_open_page_and_empty_filter_is_independent(window, tmp_path):
+    for name in ["visible.wav", ".hidden.wav"]:
+        (tmp_path / name).write_bytes(b"x")
+    (tmp_path / "empty.wav").touch()
+    page = window.batch
+    page.folder = str(tmp_path)
+    form = window.settings.forms["batch"]
+    form.widgets["skip_empty"].setChecked(False)
+    form.widgets["sort"].setCurrentIndex(2)
+    window.settings.save_section("batch")
+    page.scan()
+
+    assert page.skip_hidden.isChecked() and not page.skip_empty.isChecked()
+    assert page.sort.currentData() == "size"
+    assert [p.name for p in page._ordered_files()] == ["empty.wav", "visible.wav"]
+    page.skip_hidden.setChecked(False)
+    window.refresh_all()
+    page.scan()
+    assert {p.name for p in page._ordered_files()} == {"empty.wav", "visible.wav", ".hidden.wav"}
 
 
 def test_voiceprints_page_lists(window, services):

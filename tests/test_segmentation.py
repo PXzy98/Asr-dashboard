@@ -26,10 +26,15 @@ def test_duration_strategy_overlap_and_tail():
     assert b[0].start == 0 and b[0].end == 60 and b[0].overlap_prev == 0
     assert b[1].start == pytest.approx(59.5) and b[1].overlap_prev == pytest.approx(0.5)
     assert b[-1].end == 150
-    # short tail is merged into previous chunk
+    # A short tail gets enough audio without exceeding the hard maximum.
     b2 = segm.split_duration(122, p)
-    assert all(x.end - x.start >= 5 for x in b2)
+    assert all(5 <= x.end - x.start <= 60 for x in b2)
     assert b2[-1].end == 122
+
+
+def test_hybrid_short_tail_respects_maximum():
+    bounds = segm.split_hybrid(62, [], SegParams(overlap=0.5))
+    assert bounds == [Bound(0, 57.5), Bound(57, 62, 0.5)]
 
 
 def test_hybrid_cuts_in_longest_silence():

@@ -90,6 +90,37 @@ def test_verbose_json_fallback_to_json():
     assert not e.capabilities.segment_timestamps and e.wants_chunked_input()
 
 
+@pytest.mark.parametrize("fmt", ["text", "json", "srt", "vtt", "verbose_json"])
+def test_azure_request_options_and_each_response_format(fmt):
+    responses = {
+        "text": httpx.Response(200, text="hello"),
+        "json": httpx.Response(200, json={"text": "hello"}),
+        "srt": httpx.Response(200, text="1\n00:00:00,500 --> 00:00:01,000\nhello\n"),
+        "vtt": httpx.Response(200, text="WEBVTT\n\n00:00:00.500 --> 00:00:01.000\nhello\n"),
+        "verbose_json": httpx.Response(200, json=verbose("hello", start=0.5, end=1.0)),
+    }
+
+    def handler(req):
+        assert req.url.path == "/v1/openai/deployments/audit/audio/transcriptions"
+        assert req.url.params["api-version"] == "2024-06-01"
+        assert req.headers["api-key"] == KEY and "authorization" not in req.headers
+        fields = req.content.decode("latin-1")
+        assert f'name="response_format"\r\n\r\n{fmt}' in fields
+        assert 'name="temperature"\r\n\r\n0.4' in fields
+        assert 'name="language"\r\n\r\nen' in fields
+        assert 'name="audit_extra"\r\n\r\nyes' in fields
+        if fmt == "verbose_json":
+            assert 'name="timestamp_granularities[]"\r\n\r\nword' in fields
+        return responses[fmt]
+
+    e, _ = engine(handler, language="en", extra={"audit_extra": "yes"},
+                  options={"response_format": fmt, "temperature": 0.4, "word_timestamps": True,
+                           "azure": True, "deployment": "audit", "api_version": "2024-06-01"})
+    segs = e.transcribe([chunk(2)], None, None, lambda *a: None, CancelToken())
+    assert segs[0].text == "hello"
+    assert segs[0].start == (0.0 if fmt in ("text", "json") else 0.5)
+
+
 def test_retry_after_parse():
     assert parse_retry_after("3") == 3.0
     assert parse_retry_after(None) is None
@@ -188,6 +219,25 @@ def test_custom_http_async_polling():
     segs = e.transcribe([chunk(2, off=1)], "zh", None, lambda *a: None, CancelToken())
     assert polls[-1].endswith("/tasks/T1") and len(sleeps) == 2
     assert segs[0].text == "done!" and segs[0].start == pytest.approx(1.2)
+
+
+@pytest.mark.parametrize("body_type", ["multipart", "raw"])
+def test_custom_http_put_audio_body_modes(body_type):
+    def handler(req):
+        assert req.method == "PUT" and req.url.path == "/v1/upload"
+        assert req.headers["x-model"] == "m"
+        if body_type == "raw":
+            assert req.content.startswith(b"RIFF") and req.headers["content-type"] == "audio/wav"
+        else:
+            assert b'name="custom_audio"' in req.content and b'RIFF' in req.content
+            assert b'audit context' in req.content
+        return httpx.Response(200, json={"text": "hello"})
+
+    opts = {"method": "PUT", "url": "{{base_url}}/upload", "headers": {"X-Model": "{{model}}"},
+            "body_type": body_type, "file_field": "custom_audio", "body": {"prompt": "{{context}}"},
+            "text_path": "$.text"}
+    e, _ = engine(handler, type="custom_http", options=opts)
+    assert e.transcribe([chunk(2)], None, "audit context", lambda *a: None, CancelToken())[0].text == "hello"
 
 
 def test_dashscope_flow():

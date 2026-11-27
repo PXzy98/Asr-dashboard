@@ -147,3 +147,35 @@ def test_abandon(tmp_path):
     B.abandon(m)
     assert not B.BatchManifest.load(m.path).unfinished
     shutil.rmtree(tmp_path / "out")
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_batch_sleep_and_oom_retry_settings(tmp_path, monkeypatch, enabled):
+    calls = []
+
+    class Inhibitor:
+        def __enter__(self):
+            calls.append("inhibit")
+
+        def __exit__(self, *exc):
+            calls.append("release")
+
+    def process(*args):
+        calls.append("process")
+        if calls.count("process") == 1:
+            raise RuntimeError("CUDA out of memory")
+        return fake_process()(*args)
+
+    def reduce_batch():
+        calls.append("reduce")
+        return True
+
+    root = tmp_path / "in"
+    root.mkdir()
+    f = root / "a.wav"
+    f.write_bytes(b"test")
+    manifest = B.BatchManifest.create(root, [f], tmp_path / "out", {})
+    monkeypatch.setattr(B, "SleepInhibitor", Inhibitor)
+    B.BatchRunner(manifest, process, prevent_sleep=enabled, oom_retry=enabled, reduce_batch=reduce_batch).run()
+    assert calls == (["inhibit", "process", "reduce", "process", "release"] if enabled else ["process"])
+    assert manifest.items[0].status == (B.DONE if enabled else B.FAILED)

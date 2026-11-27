@@ -97,11 +97,13 @@ class PyannoteDiarizer(BaseDiarizer):
     def load(self) -> None:
         if self.pipeline is not None:
             return
+        ready, reason = availability(self.model_dir)
+        if not ready:
+            raise RuntimeError(reason)
+
         import torch
         from pyannote.audio import Pipeline
 
-        if not model_ready(self.model_dir):
-            raise RuntimeError("pyannote Community-1 模型尚未下载到本地，请先在设置页完成下载")
         self.pipeline = Pipeline.from_pretrained(self.model_dir)  # local dir -> offline, no token
         self.pipeline.to(torch.device(self.device))
         log.info("pyannote pipeline 已加载：%s（%s）", self.model_dir, self.device)

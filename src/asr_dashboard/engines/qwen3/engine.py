@@ -8,7 +8,7 @@ import threading
 
 from asr_dashboard.config.schema import QWEN_LANGUAGES, Qwen3Section
 from asr_dashboard.core import devices
-from asr_dashboard.core.sentences import attach_punctuation, split_sentences
+from asr_dashboard.core.sentences import attach_punctuation, clamp_word_timestamps, split_sentences
 from asr_dashboard.engines.base import BaseASREngine, EngineCapabilities, ProgressFn
 from asr_dashboard.engines.qwen3 import common
 from asr_dashboard.engines.qwen3.common import (
@@ -137,17 +137,26 @@ class Qwen3LocalEngine(BaseASREngine):
     def _model_paths(self) -> tuple[str, str]:
         c = self.cfg
         native = c.backend == "transformers"
+        repo = REPO_IDS[(c.variant, native)]
+        arepo = ALIGNER_REPO[native]
         if c.source == "local":
             if not c.local_path:
                 raise RuntimeError("模型来源为“本地”，但没有设置本地模型路径")
-            return c.local_path, c.aligner_local_path or ALIGNER_REPO[native]
-        repo = REPO_IDS[(c.variant, native)]
-        arepo = ALIGNER_REPO[native]
+            repo, arepo = c.local_path, c.aligner_local_path or arepo
         if c.source == "modelscope":
             from asr_dashboard.engines.qwen3.model_manager import modelscope_download
 
             return modelscope_download(repo, c.cache_dir or None), (
                 modelscope_download(arepo, c.cache_dir or None) if c.aligner.enabled else arepo)
+        if c.cache_dir and not native:
+            from asr_dashboard.engines.qwen3.model_manager import hf_download
+
+            # qwen-asr does not forward cache_dir to AutoProcessor. Resolve a local snapshot
+            # so the processor and weights always come from the same configured cache.
+            if c.source == "huggingface":
+                repo = hf_download(repo, c.cache_dir)
+            if c.aligner.enabled and (c.source == "huggingface" or not c.aligner_local_path):
+                arepo = hf_download(arepo, c.cache_dir)
         return repo, arepo
 
     def _apply_cache_env(self) -> None:
@@ -304,6 +313,7 @@ class Qwen3LocalEngine(BaseASREngine):
             self.load()
         forced = lang_name(language or self.cfg.language)
         n = len(chunks)
+        progress_total = 2 * n if self.aligner is not None and self.cfg.aligner.enabled else n
         raws: list[common.RawResult | None] = [None] * n
         bs = self._fit_batch(n if self.batch_size in (-1, 0) else max(1, self.batch_size), chunks)
         i = 0
@@ -334,7 +344,7 @@ class Qwen3LocalEngine(BaseASREngine):
             for k, r in enumerate(res):
                 raws[i + k] = r
             i += len(batch)
-            on_progress(i, n, f"识别 {i}/{n}")
+            on_progress(i, progress_total, f"识别 {i}/{n}")
         segments: list[Segment] = []
         align_todo = []
         for c, r in zip(chunks, raws, strict=True):
@@ -350,8 +360,13 @@ class Qwen3LocalEngine(BaseASREngine):
             if r.text.strip():
                 segments.append(Segment(r.text.strip(), c.offset, c.end, language=lang_code(lang)))
         if align_todo:
-            on_progress(n, n, "对齐")
-            segments.extend(self._align(align_todo, on_progress, cancel))
+            aligned_base = progress_total - len(align_todo)
+            on_progress(aligned_base, progress_total, f"对齐 0/{len(align_todo)}")
+
+            def align_progress(i: int, _total: int, msg: str) -> None:
+                on_progress(aligned_base + i, progress_total, msg)
+
+            segments.extend(self._align(align_todo, align_progress, cancel))
         segments.sort(key=lambda s: s.start)
         return segments
 
@@ -376,9 +391,7 @@ class Qwen3LocalEngine(BaseASREngine):
                     continue
                 shifted = [(t, s + c.offset, e + c.offset) for t, s, e in items]
                 words = attach_punctuation(r.text, shifted)
-                for w in words:  # clamp into the chunk
-                    w.start = min(max(w.start, c.offset), c.end)
-                    w.end = min(max(w.end, w.start), c.end)
+                clamp_word_timestamps(words, c.offset, c.end)
                 sents = split_sentences(words, self.sentence_max_duration, language=lang_code(lang))
                 out.extend(sents or [Segment(r.text.strip(), c.offset, c.end, language=lang_code(lang))])
             done += len(part)

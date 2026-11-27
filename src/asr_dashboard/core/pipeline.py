@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -115,6 +116,7 @@ class Pipeline:
         src = Path(req.source)
         out_dir = Path(req.output_dir or cfg.app.output_dir)
         stem = req.output_stem or src.stem
+        on_existing = req.on_existing or ("overwrite" if cfg.output.on_existing == "overwrite" else "rename")
         wav_path: Path | None = None
 
         try:
@@ -139,25 +141,42 @@ class Pipeline:
                 warnings.append("当前引擎不支持上下文提示，本次未使用上下文")
                 context = None
 
-            # 3. load ------------------------------------------------------------------
-            step("load", 0.0, "加载模型")
-            t = time.perf_counter()
-            self.engine.load()
-            timings["模型加载"] = time.perf_counter() - t
-            cancel.raise_if_cancelled()
+            # Local chunk planning uses the decoded samples and configured limits only.
+            # Overlap the CPU VAD scan with the first model load.
+            def plan(token: CancelToken) -> tuple[list[AudioChunk], list[segm.Bound], float]:
+                started = time.perf_counter()
+                chunks, bounds = self._plan(samples, wav_path, token)
+                return chunks, bounds, time.perf_counter() - started
 
-            # 4. segmentation -------------------------------------------------------------
-            step("segment", 0.0, "分段")
-            t = time.perf_counter()
-            chunks, bounds = self._plan(samples, wav_path)
-            timings["分段"] = time.perf_counter() - t
+            step("load", 0.0, "加载模型")
+            parallel_plan = (caps.is_local and not self.engine.is_loaded and self.use_silero
+                             and self.engine.wants_chunked_input()
+                             and cfg.segmentation.strategy != "duration"
+                             and duration > cfg.segmentation.max_segment)
+            plan_cancel = CancelToken()
+            cancel.on_cancel(plan_cancel.cancel)
+            try:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    pending = executor.submit(plan, plan_cancel) if parallel_plan else None
+                    try:
+                        t = time.perf_counter()
+                        self.engine.load()
+                        timings["模型加载"] = time.perf_counter() - t
+                        cancel.raise_if_cancelled()
+                        step("segment", 0.0, "分段")
+                        chunks, bounds, timings["分段"] = pending.result() if pending else plan(plan_cancel)
+                    finally:
+                        plan_cancel.cancel()
+            finally:
+                cancel.remove_callback(plan_cancel.cancel)
+            cancel.raise_if_cancelled()
 
             # 5. recognition (+ streaming) -----------------------------------------------
             t = time.perf_counter()
             stream = None
             if cfg.output.streaming:
                 stream = StreamingWriter(out_dir, stem, cfg.output.formats, ExportOptions.from_config(cfg.output),
-                                         overwrite=(req.on_existing or cfg.output.on_existing) == "overwrite")
+                                         overwrite=on_existing == "overwrite")
             segments = self._recognize(chunks, bounds, context, step, cancel, stream)
             timings["识别"] = time.perf_counter() - t
             for w in self.engine.warnings:
@@ -211,7 +230,7 @@ class Pipeline:
             if cfg.output.auto_save:
                 remaining = [f for f in cfg.output.formats if f not in outputs] + (["md"] if result.summary else [])
                 outputs.update(save_outputs(result, out_dir, stem, remaining, ExportOptions.from_config(cfg.output),
-                                            req.on_existing or "rename"))
+                                            on_existing))
             timings["导出"] = time.perf_counter() - t
             timings["总计"] = time.perf_counter() - t_all
             step("export", 1.0, "完成")
@@ -229,7 +248,7 @@ class Pipeline:
                 audiomod.safe_unlink(wav_path)
 
     # ------------------------------------------------------------------ stages
-    def _plan(self, samples: np.ndarray, wav_path: Path) -> tuple[list[AudioChunk], list[segm.Bound]]:
+    def _plan(self, samples: np.ndarray, wav_path: Path, cancel: CancelToken) -> tuple[list[AudioChunk], list[segm.Bound]]:
         total = len(samples) / audiomod.SAMPLE_RATE
         if not self.engine.wants_chunked_input():
             return [AudioChunk(offset=0.0, duration=total, path=wav_path, samples=samples)], [segm.Bound(0.0, total)]
@@ -238,12 +257,14 @@ class Pipeline:
         if caps.max_audio_seconds:
             cap = min(cap or caps.max_audio_seconds, caps.max_audio_seconds)
         params = segm.SegParams.from_config(self.cfg.segmentation, cap)
-        bounds = segm.plan_chunks(samples, params, use_silero=self.use_silero)
+        bounds = segm.plan_chunks(samples, params, use_silero=self.use_silero, cancel=cancel)
         return segm.make_chunks(samples, bounds), bounds
 
     def _recognize(self, chunks, bounds, context, step, cancel, stream) -> list[Segment]:
         n = len(chunks)
-        group = max(1, getattr(self.engine, "batch_size", 8) if getattr(self.engine, "batch_size", 8) > 0 else n)
+        batch_size = getattr(self.engine, "batch_size", 8)
+        group = batch_size if batch_size > 0 else max(1, n)
+        local = self.engine.capabilities.is_local
         per_chunk: list[list[Segment]] = [[] for _ in range(n)]
         written = 0
         done = 0
@@ -252,11 +273,10 @@ class Pipeline:
             cancel.raise_if_cancelled()
             part = chunks[g0:g0 + group]
 
-            def on_prog(i: int, tot: int, msg: str, base=g0) -> None:
-                if msg.startswith("识别"):
-                    step("recognize", (base + i) / n, f"识别 {base + i}/{n}")
-                else:
-                    step("recognize", (base + min(i, tot)) / n, msg)
+            def on_prog(i: int, tot: int, msg: str, base=g0, size=len(part)) -> None:
+                if local and msg.startswith("识别"):
+                    msg = f"识别 {base + i}/{n}"
+                step("recognize", (base + size * i / tot) / n, msg)
 
             segs = self.engine.transcribe(part, self._language(), context, on_prog, cancel)
             for s in segs:

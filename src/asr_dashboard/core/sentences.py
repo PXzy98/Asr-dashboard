@@ -40,6 +40,19 @@ def attach_punctuation(text: str, items: list[tuple[str, float, float]]) -> list
     return words
 
 
+def clamp_word_timestamps(words: list[Word], start: float, end: float) -> None:
+    """Keep aligned words ordered and give zero-length words a small duration within the chunk."""
+    if not words:
+        return
+    minimum = min(0.01, (end - start) / len(words))
+    previous_end = start
+    for i, word in enumerate(words):
+        latest_end = end - minimum * (len(words) - i - 1)
+        word.start = min(max(previous_end, word.start), latest_end - minimum)
+        word.end = min(max(word.start + minimum, word.end), latest_end)
+        previous_end = word.end
+
+
 def split_sentences(words: list[Word], max_duration: float = 15.0, pause: float = 0.6,
                     language: str | None = None) -> list[Segment]:
     """Split a word stream on sentence-final punctuation, pauses > ``pause`` s or length > ``max_duration``."""

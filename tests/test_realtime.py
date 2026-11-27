@@ -100,6 +100,32 @@ def test_validate_success():
     assert r.ok and "句子0。" in r.text and r.first_text_latency is not None and r.total < 10
 
 
+def test_dashscope_realtime_validation_passes_language_model_and_audio():
+    class DashScopeServer(FakeVllmServer):
+        async def handler(self, ws):
+            self.model_query = ws.request.path
+            await ws.send(json.dumps({"type": "session.created"}))
+            async for raw in ws:
+                msg = json.loads(raw)
+                match msg["type"]:
+                    case "session.update":
+                        self.session = msg["session"]
+                        await ws.send(json.dumps({"type": "session.updated"}))
+                    case "input_audio_buffer.append":
+                        self.total_samples += len(base64.b64decode(msg["audio"])) // 2
+                    case "session.finish":
+                        await ws.send(json.dumps({"type": "conversation.item.input_audio_transcription.completed",
+                                                  "transcript": "Local test"}))
+                        await ws.send(json.dumps({"type": "session.finished"}))
+
+    server = DashScopeServer(key="mock-key")
+    result = run(validate_async("dashscope_realtime", server.start(), "mock-key", "mock-dashscope", "en", chunk_ms=160))
+    assert result.ok and result.text == "Local test"
+    assert "model=mock-dashscope" in server.model_query
+    assert server.session["input_audio_transcription"]["language"] == "en"
+    assert server.session["sample_rate"] == 16000 and server.total_samples > 16000
+
+
 def test_validate_failures():
     srv = FakeVllmServer(key="k123")
     url = srv.start()
@@ -184,6 +210,32 @@ def test_realtime_disabled_until_validated():
     assert c.realtime_active
     c.realtime.enabled = False
     assert not c.realtime_active
+
+
+@pytest.mark.parametrize("source,amplitude", [("microphone", .125), ("system", .25), ("mixed", .375)])
+def test_realtime_source_selection_and_mix(source, amplitude, monkeypatch):
+    from asr_dashboard.realtime import capture
+
+    class TestMic(capture._Source):
+        def start(self):
+            self._emit(np.full(800, .125, np.float32), 16000)
+
+        def stop(self):
+            pass
+
+    class TestLoopback(TestMic):
+        def start(self):
+            self._emit(np.full((800, 2), .25, np.float32), 16000)
+
+    monkeypatch.setattr(capture, "MicSource", TestMic)
+    monkeypatch.setattr(capture, "LoopbackSource", TestLoopback)
+    monkeypatch.setattr(capture, "loopback_available", lambda: True)
+    frames = []
+    recorder = capture.AudioCapture(source, frames.append)
+    recorder.start()
+    recorder.stop()
+    assert len(frames) == 1 and frames[0].shape == (800,)
+    assert np.allclose(frames[0], amplitude)
 
 
 def test_first_sentence_after_reconnect_is_deduplicated(tmp_path):

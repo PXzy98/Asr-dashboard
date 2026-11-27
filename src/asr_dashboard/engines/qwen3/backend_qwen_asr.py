@@ -24,6 +24,7 @@ class QwenAsrBackend(Qwen3Backend):
     def __init__(self) -> None:
         self.model = None
         self._cancel = None
+        self._unhook_cancellation = None
 
     def build_kwargs(self, p: LoadParams) -> dict:
         kw: dict = {
@@ -44,23 +45,43 @@ class QwenAsrBackend(Qwen3Backend):
         kw = self.build_kwargs(p)
         # forced aligner is loaded separately (aligner.py) so that unsupported languages can be skipped
         self.model = Qwen3ASRModel.from_pretrained(p.model_path, **kw)
-        self._hook_generate()
+        self._hook_cancellation()
         return {"pretrained_model_name_or_path": p.model_path, **kw}
 
-    def _hook_generate(self) -> None:
-        """qwen-asr forwards extra generate() kwargs to the HF thinker.generate (verified in 0.0.6), so a
-        stopping criterion lets a cancel interrupt a running batch instead of waiting for it to finish."""
+    def _hook_cancellation(self) -> None:
+        """Check cancellation between audio encoder calls and during token generation."""
         inner = getattr(self.model, "model", None)
         orig = getattr(inner, "generate", None)
         if orig is None:
             return
+        instance_generate = vars(inner).get("generate")
 
         def generate(*a, **kw):
             if self._cancel is not None:
+                self._cancel.raise_if_cancelled()
                 kw.setdefault("stopping_criteria", cancel_stopping_criteria(self._cancel))
             return orig(*a, **kw)
 
         inner.generate = generate
+        audio_tower = getattr(getattr(inner, "thinker", None), "audio_tower", None)
+        audio_hook = None
+        if audio_tower is not None:
+            # qwen-asr encodes each item separately before generating the first token.
+            audio_hook = audio_tower.register_forward_pre_hook(self._check_audio_cancel)
+
+        def unhook() -> None:
+            if audio_hook is not None:
+                audio_hook.remove()
+            if instance_generate is None:
+                del inner.generate
+            else:
+                inner.generate = instance_generate
+
+        self._unhook_cancellation = unhook
+
+    def _check_audio_cancel(self, _module, _inputs) -> None:
+        if self._cancel is not None:
+            self._cancel.raise_if_cancelled()
 
     def set_batch_size(self, n: int) -> None:
         if self.model is not None:
@@ -76,4 +97,8 @@ class QwenAsrBackend(Qwen3Backend):
         return [RawResult(language=r.language or None, text=r.text or "") for r in res]
 
     def unload(self) -> None:
+        if self._unhook_cancellation is not None:
+            self._unhook_cancellation()
+            self._unhook_cancellation = None
+        self._cancel = None
         self.model = None

@@ -1,10 +1,11 @@
 import logging
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from asr_dashboard.config.schema import Qwen3Section
-from asr_dashboard.engines.qwen3 import common
+from asr_dashboard.engines.qwen3 import backend_qwen_asr, common
 from asr_dashboard.engines.qwen3 import engine as eng
 from asr_dashboard.engines.qwen3.common import RawResult
 from asr_dashboard.models import AudioChunk, CancelledError, CancelToken
@@ -60,6 +61,16 @@ def test_transformers_backend_uses_hf_repos(patched):
     assert e.backend.params.aligner_path == "Qwen/Qwen3-ForcedAligner-0.6B-hf"
 
 
+def test_custom_huggingface_cache_uses_local_snapshots(patched, monkeypatch, tmp_path):
+    from asr_dashboard.engines.qwen3 import model_manager
+
+    monkeypatch.setattr(model_manager, "hf_download", lambda repo, cache: str(tmp_path / repo))
+    q = Qwen3Section(device="cpu", cache_dir=str(tmp_path))
+    p = patched(q).build_load_params()
+    assert p.model_path == str(tmp_path / "Qwen/Qwen3-ASR-1.7B")
+    assert p.aligner_path == str(tmp_path / "Qwen/Qwen3-ForcedAligner-0.6B")
+
+
 def test_offsets_and_sentence_split_with_aligner(patched):
     e = patched(Qwen3Section(device="cpu", max_inference_batch_size=2))
     segs = e.transcribe(chunks(3), None, "术语：千问", lambda *a: None, CancelToken())
@@ -75,6 +86,23 @@ def test_no_aligner_uses_chunk_bounds(patched):
     segs = e.transcribe(chunks(2), "zh", None, lambda *a: None, CancelToken())
     assert [(s.start, s.end) for s in segs] == [(0.0, 10.0), (10.0, 20.0)]
     assert e.backend.calls[0][2] == ["Chinese", "Chinese"]
+
+
+def test_alignment_progress_and_zero_length_word_timestamps(patched, monkeypatch):
+    backend = FakeBackend(script=lambda i, w: RawResult("English", "Hello. World. End."))
+    e = patched(Qwen3Section(device="cpu"), backend=backend)
+    e.load()
+    monkeypatch.setattr(e, "_fit_batch", lambda bs, chunks: 1)
+    monkeypatch.setattr(e.aligner, "align", lambda *args: [[
+        ("Hello", 0, 0), ("World", 2, 3), ("End", 10, 10),
+    ]])
+    progress = []
+    segments = e.transcribe(chunks(2), None, None, lambda i, n, msg: progress.append(i / n), CancelToken())
+    assert progress == [0.25, 0.5, 0.5, 0.75, 1.0]
+    assert [s.text for s in segments] == ["Hello.", "World.", "End."] * 2
+    assert all(0 <= s.start < s.end <= 20 for s in segments)
+    assert segments[1].start == 2 and segments[1].end == 3
+    assert segments[2].end == 10 and segments[-1].end == 20
 
 
 def test_unsupported_language_skips_alignment(patched):
@@ -119,6 +147,34 @@ def test_cancel(patched):
     tok.cancel()
     with pytest.raises(CancelledError):
         e.transcribe(chunks(2), None, None, lambda *a: None, tok)
+
+
+def test_qwen_asr_cancels_between_audio_encoder_calls(monkeypatch):
+    backend = backend_qwen_asr.QwenAsrBackend()
+    token = CancelToken()
+    hooks = []
+
+    def register(hook):
+        hooks.append(hook)
+        return SimpleNamespace(remove=hooks.clear)
+
+    tower = SimpleNamespace(register_forward_pre_hook=register)
+
+    def generate(**kwargs):
+        hooks[0](tower, ())
+        token.cancel()
+        hooks[0](tower, ())
+        pytest.fail("generation continued after cancellation")
+
+    model = SimpleNamespace(thinker=SimpleNamespace(audio_tower=tower), generate=generate)
+    backend.model = SimpleNamespace(model=model)
+    backend.set_cancel(token)
+    monkeypatch.setattr(backend_qwen_asr, "cancel_stopping_criteria", lambda cancel: [])
+    backend._hook_cancellation()
+    with pytest.raises(CancelledError):
+        model.generate()
+    backend.unload()
+    assert not hooks and model.generate is generate
 
 
 def test_max_chunk_seconds_capped_for_aligner():

@@ -8,6 +8,7 @@ import threading
 import numpy as np
 
 from asr_dashboard.core.audio import SAMPLE_RATE
+from asr_dashboard.models import CancelledError, CancelToken
 
 log = logging.getLogger(__name__)
 
@@ -27,17 +28,16 @@ def silero_available() -> bool:
 
 def _load():
     global _model
-    with _lock:
-        if _model is None:
-            from silero_vad import load_silero_vad
+    if _model is None:
+        from silero_vad import load_silero_vad
 
-            _model = load_silero_vad()
-        return _model
+        _model = load_silero_vad()
+    return _model
 
 
 def speech_regions(samples: np.ndarray, sr: int = SAMPLE_RATE, threshold: float = 0.5,
                    min_silence: float = 0.3, min_speech: float = 0.25,
-                   use_silero: bool = True) -> list[tuple[float, float]]:
+                   use_silero: bool = True, cancel: CancelToken | None = None) -> list[tuple[float, float]]:
     """Return speech regions in seconds."""
     if len(samples) == 0:
         return []
@@ -46,14 +46,23 @@ def speech_regions(samples: np.ndarray, sr: int = SAMPLE_RATE, threshold: float 
             import torch
             from silero_vad import get_speech_timestamps
 
-            model = _load()
-            ts = get_speech_timestamps(
-                torch.from_numpy(np.ascontiguousarray(samples, dtype=np.float32)), model,
-                sampling_rate=sr, threshold=threshold,
-                min_silence_duration_ms=int(min_silence * 1000),
-                min_speech_duration_ms=int(min_speech * 1000), return_seconds=True,
-            )
+            def check_cancel(_percent: float) -> None:
+                cancel.raise_if_cancelled()
+
+            # Silero keeps recurrent state on the shared model during a scan.
+            with _lock:
+                if cancel:
+                    cancel.raise_if_cancelled()
+                ts = get_speech_timestamps(
+                    torch.from_numpy(np.ascontiguousarray(samples, dtype=np.float32)), _load(),
+                    sampling_rate=sr, threshold=threshold,
+                    min_silence_duration_ms=int(min_silence * 1000),
+                    min_speech_duration_ms=int(min_speech * 1000), return_seconds=True,
+                    progress_tracking_callback=check_cancel if cancel else None,
+                )
             return [(float(t["start"]), float(t["end"])) for t in ts]
+        except CancelledError:
+            raise
         except Exception as e:  # noqa: BLE001
             log.warning("Silero VAD 失败，改用能量阈值检测：%s", e)
     return energy_regions(samples, sr, min_silence=min_silence, min_speech=min_speech)

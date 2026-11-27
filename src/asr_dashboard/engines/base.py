@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from asr_dashboard.models import AudioChunk, CancelToken, Segment
 from asr_dashboard.settings_fields import SettingField
 
-ProgressFn = Callable[[int, int, str], None]
+ProgressFn = Callable[[int, int, str], None]  # completed work, total work (> 0), status text
 
 
 @dataclass

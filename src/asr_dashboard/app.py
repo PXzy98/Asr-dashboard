@@ -24,14 +24,18 @@ def setup_logging(cfg=None) -> Path:
     for h in list(root.handlers):
         if getattr(h, "_asr_dashboard", False):
             root.removeHandler(h)
+            h.close()
     level = getattr(logging, lc.level if lc else "INFO")
     root.setLevel(level)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     fh = logging.handlers.RotatingFileHandler(log_dir / "asr-dashboard.log", encoding="utf-8",
                                               maxBytes=(lc.max_file_size_mb if lc else 10) * 1024 * 1024,
                                               backupCount=lc.backup_count if lc else 5)
-    sh = logging.StreamHandler(sys.stderr)
-    for h in (fh, sh):
+    handlers = [fh]
+    # Windows GUI launches (pythonw.exe and windowed builds) can have no stderr.
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler(sys.stderr))
+    for h in handlers:
         h.setFormatter(fmt)
         h.addFilter(RedactingFilter())
         h._asr_dashboard = True  # type: ignore[attr-defined]

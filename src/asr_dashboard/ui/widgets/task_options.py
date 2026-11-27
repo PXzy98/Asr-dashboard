@@ -193,6 +193,9 @@ class TaskOptions(QWidget):
     # ------------------------------------------------------------------ populate
     def reload(self) -> None:
         cfg = self.services.cfg
+        language_default = cfg.qwen3.language
+        language_changed = language_default != getattr(self, "_local_language_default", language_default)
+        self._local_language_default = language_default
         cur = self.engine.currentData() or _default_engine(cfg)
         self.engine.blockSignals(True)
         self.engine.clear()
@@ -228,16 +231,17 @@ class TaskOptions(QWidget):
         for k, cb in self.formats.items():
             cb.setChecked(k in cfg.output.formats)
         self.pp_mode.setText("文本后处理：" + (f"大模型（{cfg.llm.model}）" if cfg.llm_active else "规则"))
-        self._on_engine()
+        self._on_engine(use_config_language=language_changed)
 
-    def _on_engine(self, *_a) -> None:
+    def _on_engine(self, *_a, use_config_language: bool = False) -> None:
         eid = self.engine.currentData()
         if not eid:
             return
         base, _ = registry.split_id(eid)
         local = base == registry.LOCAL_ID
         cfg = self.services.cfg
-        cur_lang = self.language.currentData() or (cfg.qwen3.language if local else "auto")
+        cur_lang = None if local and use_config_language else self.language.currentData()
+        cur_lang = cur_lang or (cfg.qwen3.language if local else "auto")
         self.language.clear()
         self.language.addItem("自动识别", userData="auto")
         if local:

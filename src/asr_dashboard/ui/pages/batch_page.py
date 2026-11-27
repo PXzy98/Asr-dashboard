@@ -51,6 +51,8 @@ class BatchPage(Page):
         self.worker: BatchWorker | None = None
 
         cfg = services.cfg
+        self._batch_defaults = cfg.batch.model_copy()
+        self._on_existing_default = cfg.output.on_existing
         src = Card("1. 选择文件夹并预览清单")
         self.folder_btn = PrimaryPushButton(FIF.FOLDER, "选择文件夹")
         self.folder_btn.clicked.connect(self.choose_folder)
@@ -60,6 +62,8 @@ class BatchPage(Page):
         self.recursive.setChecked(cfg.batch.recursive)
         self.skip_hidden = zh_switch(SwitchButton())
         self.skip_hidden.setChecked(cfg.batch.skip_hidden)
+        self.skip_empty = zh_switch(SwitchButton())
+        self.skip_empty.setChecked(cfg.batch.skip_empty)
         self.sort = ComboBox()
         for v, t in [("natural", "自然排序"), ("mtime", "修改时间"), ("size", "文件大小")]:
             self.sort.addItem(t, userData=v)
@@ -69,7 +73,8 @@ class BatchPage(Page):
         self.exts.setText(",".join(cfg.batch.extensions))
         rescan = PushButton(FIF.SYNC, "重新扫描")
         rescan.clicked.connect(self.scan)
-        src.lay.addLayout(row(BodyLabel("包含子文件夹"), self.recursive, BodyLabel("跳过隐藏/空文件"), self.skip_hidden,
+        src.lay.addLayout(row(BodyLabel("包含子文件夹"), self.recursive, BodyLabel("跳过隐藏文件"), self.skip_hidden,
+                              BodyLabel("跳过空文件"), self.skip_empty,
                               BodyLabel("排序"), self.sort, self.exts, rescan))
         self.preview = ListWidget()
         self.preview.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
@@ -145,7 +150,7 @@ class BatchPage(Page):
             return
         exts = [e.strip() for e in self.exts.text().split(",") if e.strip()] or None
         files = B.scan_folder(self.folder, self.recursive.isChecked(), exts, self.skip_hidden.isChecked(),
-                              self.skip_hidden.isChecked(), self.sort.currentData())
+                              self.skip_empty.isChecked(), self.sort.currentData())
         self.preview.clear()
         for f in files:
             it = QListWidgetItem(str(Path(f).relative_to(self.folder)))
@@ -316,6 +321,22 @@ class BatchPage(Page):
 
     def refresh(self) -> None:
         self.options.reload()
+        cfg = self.services.cfg
+        controls = {
+            "recursive": self.recursive.setChecked,
+            "skip_hidden": self.skip_hidden.setChecked,
+            "skip_empty": self.skip_empty.setChecked,
+            "sort": lambda value: self.sort.setCurrentIndex(["natural", "mtime", "size"].index(value)),
+            "extensions": lambda value: self.exts.setText(",".join(value)),
+        }
+        for field, apply in controls.items():
+            value = getattr(cfg.batch, field)
+            if value != getattr(self._batch_defaults, field):
+                apply(value)
+        self._batch_defaults = cfg.batch.model_copy()
+        if cfg.output.on_existing != self._on_existing_default:
+            self._on_existing_default = cfg.output.on_existing
+            self.on_existing.setCurrentIndex(["skip", "overwrite", "rename"].index(self._on_existing_default))
 
     def is_busy(self) -> bool:
         return self.worker is not None and self.worker.isRunning()

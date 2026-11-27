@@ -9,7 +9,7 @@ import numpy as np
 
 from asr_dashboard.core import vad as vadmod
 from asr_dashboard.core.audio import SAMPLE_RATE, slice_samples
-from asr_dashboard.models import AudioChunk, Segment, Word
+from asr_dashboard.models import AudioChunk, CancelToken, Segment, Word
 
 
 @dataclass
@@ -58,7 +58,7 @@ def split_duration(total: float, p: SegParams) -> list[Bound]:
         if end >= total:
             break
         start = end - ov
-    _merge_short_tail(out, p)
+    _adjust_short_tail(out, p, hard_cut=True)
     return out
 
 
@@ -70,6 +70,7 @@ def split_hybrid(total: float, silences: list[tuple[float, float]], p: SegParams
     out: list[Bound] = []
     cursor = 0.0
     pending_overlap = 0.0
+    hard_cut = False
     while total - cursor > p.max_segment:
         target = cursor + p.target_duration
         lo = max(cursor + p.min_segment, target - p.search_window)
@@ -87,13 +88,15 @@ def split_hybrid(total: float, silences: list[tuple[float, float]], p: SegParams
         if best is not None:
             out.append(Bound(cursor, best, pending_overlap))
             cursor, pending_overlap = best, 0.0
+            hard_cut = False
         else:  # hard cut at max length, overlap with next chunk
             cut = cursor + p.max_segment
             out.append(Bound(cursor, cut, pending_overlap))
             ov = min(p.overlap, p.max_segment / 4)
             cursor, pending_overlap = cut - ov, ov
+            hard_cut = True
     out.append(Bound(cursor, total, pending_overlap))
-    _merge_short_tail(out, p)
+    _adjust_short_tail(out, p, hard_cut=hard_cut)
     return out
 
 
@@ -124,24 +127,29 @@ def split_vad(total: float, regions: list[tuple[float, float]], p: SegParams, pa
     return out
 
 
-def _merge_short_tail(out: list[Bound], p: SegParams) -> None:
-    if len(out) >= 2 and (out[-1].end - out[-1].start) < p.min_segment:
-        last = out.pop()
-        prev = out[-1]
-        if last.end - prev.start <= p.max_segment * 1.5:
-            out[-1] = Bound(prev.start, last.end, prev.overlap_prev)
-        else:
-            out.append(last)
+def _adjust_short_tail(out: list[Bound], p: SegParams, *, hard_cut: bool) -> None:
+    if len(out) < 2 or out[-1].end - out[-1].start >= p.min_segment:
+        return
+    prev, last = out[-2:]
+    if last.end - prev.start <= p.max_segment:
+        out[-2:] = [Bound(prev.start, last.end, prev.overlap_prev)]
+    elif hard_cut and p.min_segment <= p.max_segment:
+        start = last.end - p.min_segment
+        cut = start + last.overlap_prev
+        if cut - prev.start >= p.min_segment and start > prev.start + prev.overlap_prev:
+            out[-2:] = [Bound(prev.start, cut, prev.overlap_prev), Bound(start, last.end, last.overlap_prev)]
 
 
 # ---------------------------------------------------------------------------------- facade
 def plan_chunks(samples: np.ndarray, p: SegParams, sr: int = SAMPLE_RATE,
-                use_silero: bool = True) -> list[Bound]:
+                use_silero: bool = True, cancel: CancelToken | None = None) -> list[Bound]:
+    if cancel:
+        cancel.raise_if_cancelled()
     total = len(samples) / sr
     if p.strategy == "duration":
         return split_duration(total, p)
     if p.strategy == "vad":
-        regions = vadmod.speech_regions(samples, sr, min_silence=p.min_silence, use_silero=use_silero)
+        regions = vadmod.speech_regions(samples, sr, min_silence=p.min_silence, use_silero=use_silero, cancel=cancel)
         bounds = split_vad(total, regions, p)
         return bounds or ([Bound(0.0, total)] if total <= p.max_segment else split_duration(total, p))
     # hybrid
@@ -149,12 +157,9 @@ def plan_chunks(samples: np.ndarray, p: SegParams, sr: int = SAMPLE_RATE,
         return [Bound(0.0, total)]
     sil = vadmod.silences(samples, sr, threshold_db=p.silence_threshold_db, min_silence=p.min_silence)
     if use_silero and vadmod.silero_available():
-        try:
-            regions = vadmod.speech_regions(samples, sr, min_silence=p.min_silence, use_silero=True)
-            gaps = [(a[1], b[0]) for a, b in zip(regions, regions[1:], strict=False) if b[0] - a[1] >= p.min_silence]
-            sil = sorted(set(sil) | set(gaps))
-        except Exception:  # noqa: BLE001
-            pass
+        regions = vadmod.speech_regions(samples, sr, min_silence=p.min_silence, cancel=cancel)
+        gaps = [(a[1], b[0]) for a, b in zip(regions, regions[1:], strict=False) if b[0] - a[1] >= p.min_silence]
+        sil = sorted(set(sil) | set(gaps))
     return split_hybrid(total, sil, p)
 
 
@@ -162,7 +167,8 @@ def make_chunks(samples: np.ndarray, bounds: list[Bound], sr: int = SAMPLE_RATE)
     chunks = []
     for i, b in enumerate(bounds):
         seg = slice_samples(samples, b.start, b.end, sr)
-        chunks.append(AudioChunk(offset=b.start, duration=len(seg) / sr, samples=seg, sample_rate=sr, index=i))
+        offset = max(0, round(b.start * sr)) / sr
+        chunks.append(AudioChunk(offset=offset, duration=len(seg) / sr, samples=seg, sample_rate=sr, index=i))
     return chunks
 
 

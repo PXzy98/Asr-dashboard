@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from asr_dashboard.config.schema import DiarizationSection
-from asr_dashboard.core.diarization import assign, factory
+from asr_dashboard.core.diarization import assign, factory, pyannote_backend
 from asr_dashboard.core.diarization.base import (
     DiarizationOutput,
     DiarizeRequest,
@@ -69,6 +69,14 @@ def test_speaker_clean_regions():
             Segment("a", 30, 31, speaker="A")]
     regions = assign.speaker_clean_regions("A", segs, [(29.5, 30.5, ["A", "B"])], target=20)
     assert regions == [(0, 12), (13, 29.5)]
+
+
+def test_pyannote_checks_for_weights_before_loading_native_dependencies(tmp_path, monkeypatch):
+    monkeypatch.setattr(pyannote_backend, "pyannote_version", lambda: "4.0.7")
+    monkeypatch.setitem(sys.modules, "pyannote.audio", None)
+    diarizer = pyannote_backend.PyannoteDiarizer(str(tmp_path))
+    with pytest.raises(RuntimeError, match="尚未下载 Community-1"):
+        diarizer.load()
 
 
 def _blobs(n_per, dims=16, k=3, seed=0):
