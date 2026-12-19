@@ -4,7 +4,7 @@
 
 桌面语音识别应用（Python + PyQt6 Fluent 界面）。拖入音频/视频文件或整个文件夹，得到带时间戳、带说话人姓名的转录文本，并导出为 TXT / SRT / VTT / JSON / ASS / Markdown。
 
-- **本地识别**：只提供 **Qwen3-ASR-1.7B** 和 **Qwen3-ASR-0.6B**，另配 **Qwen3-ForcedAligner-0.6B** 生成词级时间戳；30 种语言 + 22 种中文方言（自动识别）；所有参数都能在界面上调整。
+- **本地识别**支持 Qwen3-ASR 1.7B / 0.6B 和 Cohere Transcribe 2 2B / Nano。Qwen 可选独立对齐器，Cohere 始终使用内置时间戳。
 - **上下文提示（热词）**：全局默认上下文 + 多个具名词库 + 本次任务的临时上下文，自动合并去重。
 - **说话人分离**：pyannote Community-1（默认）、DiariZen（隔离环境）、WavLM 兜底；本地和 API 引擎都能用。
 - **声纹库**：登记说话人的声音和名字，转录后自动把 `SPEAKER_00` 换成真实姓名（声纹只保存在本机）。
@@ -61,27 +61,33 @@ uv sync                   # 使用 PyPI 默认的 torch（Linux 为 CUDA 版，W
 可选组件：
 ```bash
 uv sync --extra cu128 --extra flash-attn   # FlashAttention 2（需要编译环境，fp16/bf16 时可选）
-uv sync --extra cu128 --extra vllm         # vLLM 推理后端（仅 Linux）
+uv sync --extra cu128 --no-group hf --extra vllm  # vLLM 推理后端（仅 Linux）
 uv sync --extra cu128 --extra dashscope    # 阿里云 DashScope SDK（可选，程序本身直接调 HTTP）
 ```
 
 > **qwen-asr 与 Transformers 原生后端不能装在同一环境。** 官方 `qwen-asr` 包固定 `transformers==4.57.6`，而 Transformers 原生支持 Qwen3-ASR（`-hf` 模型）从 **5.13** 才开始。因此依赖分成两个互斥的依赖组：
-> - 默认组 `qwen`：`qwen-asr` 后端（推荐）。
-> - `hf` 组：Transformers 原生后端（支持 `torch.compile`）：`uv sync --extra cu128 --no-group qwen --group hf`
+> - 默认组 `hf` 使用原生 Transformers 5.27.1 或更高的 5.x 版本，加载 `-hf` 权重。
+> - 旧版 `qwen-asr` 后端可用 `uv sync --extra cu128 --no-group hf --group qwen` 安装，并在设置中选择对应后端。
 >
 > 不可用的后端在设置页置灰，并显示原因和安装命令。
 
 ### 4. 启动
 ```bash
-uv run asr-dashboard        # 或 uv run python main.py
+uv run --no-sync asr-dashboard        # 或 uv run --no-sync python main.py
 ```
-Windows 可直接双击 `ASR-Dashboard.bat`（首次运行会自动 `uv sync --extra cu128`）。
+Windows 可直接双击 `ASR-Dashboard.bat`。启动器优先使用指定的 `UV_PROJECT_ENVIRONMENT`，其次使用已安装的 `.venv-hf`，最后使用 `.venv`。首次安装默认选择 CUDA 12.8。
 
 > `uv.lock` 需要在能访问 `download.pytorch.org` 的环境中执行一次 `uv lock` 生成（三个 PyTorch 源都会被解析）。
 
 ---
 
 ## 下载模型
+
+### 本地模型管理与续转
+
+在「设置 → 本地模型管理」选择模型，下载后用内置短录音测试。单文件和批量页可独立选择模型。Cohere 使用 Hugging Face 权重，共享 Qwen 页的设备、精度和缓存目录。精简模式自动禁用规则去口头禅，热词和独立对齐器仅用于支持它们的模型。
+
+「设置 → 通用 → 本地断点续转」默认开启。多段录音每完成一批就将识别原文和时间戳原子写入用户数据目录的 `checkpoints`。用相同音频、识别参数和分段重新开始可自动续转，导出成功后删除断点。关闭此选项可以从头运行。批处理还通过原有清单恢复文件队列。
 
 ### Qwen3-ASR（HuggingFace / ModelScope / 本地目录）
 设置 → 本地模型：
@@ -91,10 +97,8 @@ Windows 可直接双击 `ASR-Dashboard.bat`（首次运行会自动 `uv sync --e
 
 也可以用命令行预先下载：
 ```bash
-uv run huggingface-cli download Qwen/Qwen3-ASR-1.7B
-uv run huggingface-cli download Qwen/Qwen3-ForcedAligner-0.6B
-# Transformers 原生后端使用 -hf 版本：Qwen/Qwen3-ASR-1.7B-hf、Qwen/Qwen3-ForcedAligner-0.6B-hf
-uv run modelscope download --model Qwen/Qwen3-ASR-1.7B
+uv run --no-sync hf download Qwen/Qwen3-ASR-1.7B-hf
+uv run --no-sync hf download Qwen/Qwen3-ForcedAligner-0.6B-hf
 ```
 
 ### pyannote Community-1（说话人分离默认后端，CC-BY-4.0）
@@ -123,6 +127,12 @@ DiariZen 自带改过的 pyannote-audio 并固定 PyTorch 2.1.1 / Python 3.10，
 上下文提示是“软引导”：Qwen3-ASR 没有专门的热词参数，上下文作为系统提示传给模型（qwen-asr 的 `context`、Transformers 的 `prompt`），能提高但不能保证专有名词的准确率。
 
 ---
+
+## WavLM 自动估计说话人数
+
+在「设置 → 说话人分离」选择「自适应（推荐）」，窗口设为 3 秒，步长设为 0.5 秒。新配置默认使用这组参数，已有配置保留原选项。转录时开启说话人分离，人数填 0 可自动估计。自动后端会优先使用已安装的 Community-1 或 DiariZen，指定 WavLM 可直接使用该算法。
+
+自适应模式优先用较长的片段估计人数，再给短片段分配标签。只说过几句话的人可能被合并，已知人数时可直接填写。相似度阈值只用于层次聚类自动估计人数。
 
 ## 建立声纹库
 

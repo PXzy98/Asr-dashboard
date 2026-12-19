@@ -9,7 +9,7 @@ dependencies = [
     # UI
     "PyQt6>=6.7",
     "PyQt6-Fluent-Widgets>=1.7",
-    # ML core (qwen-asr itself lives in the default "qwen" dependency group, see below)
+    # ML core (native Transformers is in the default hf group)
     # TorchCodec ships native extensions tied to the PyTorch minor version.
     "torch>=2.9,<2.10",
     "torchaudio>=2.9,<2.10",
@@ -46,12 +46,10 @@ rocm = ["torch>=2.8", "torchaudio>=2.8", "pytorch-triton-rocm; sys_platform == '
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-qt>=4.4", "ruff>=0.6"]
-# Official qwen-asr package (pins transformers==4.57.x). Installed by default.
+# Legacy qwen-asr package (pins transformers==4.57.x).
 qwen = ["qwen-asr>=0.0.6"]
-# Native Transformers support for the *-hf checkpoints needs transformers>=5.13,
-# which conflicts with qwen-asr's pin, so it is a separate, mutually exclusive group:
-#   uv sync --no-group qwen --group hf
-hf = ["transformers>=5.13", "accelerate>=1.2"]
+# Native Qwen3-ASR and Cohere Transcribe 2 share this runtime.
+hf = ["transformers>=5.27.1,<6", "accelerate>=1.2"]
 
 [project.scripts]
 asr-dashboard = "asr_dashboard.app:main"
@@ -64,7 +62,7 @@ build-backend = "hatchling.build"
 packages = ["src/asr_dashboard"]
 
 [tool.uv]
-default-groups = ["dev", "qwen"]
+default-groups = ["dev", "hf"]
 conflicts = [
     [{ group = "qwen" }, { group = "hf" }],
     [{ extra = "cpu" }, { extra = "cu128" }, { extra = "rocm" }],

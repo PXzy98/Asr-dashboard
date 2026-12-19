@@ -43,7 +43,8 @@ def test_settings_schema_covers_all_spec_keys():
 
 
 def test_load_params_logged_and_passed(patched, caplog):
-    cfg = Qwen3Section(variant="0.6b", max_new_tokens=2048, max_inference_batch_size=8, device="cpu", dtype="float32")
+    cfg = Qwen3Section(backend="qwen_asr", variant="0.6b", max_new_tokens=2048,
+                       max_inference_batch_size=8, device="cpu", dtype="float32")
     e = patched(cfg)
     with caplog.at_level(logging.INFO):
         e.load()
@@ -65,7 +66,7 @@ def test_custom_huggingface_cache_uses_local_snapshots(patched, monkeypatch, tmp
     from asr_dashboard.engines.qwen3 import model_manager
 
     monkeypatch.setattr(model_manager, "hf_download", lambda repo, cache: str(tmp_path / repo))
-    q = Qwen3Section(device="cpu", cache_dir=str(tmp_path))
+    q = Qwen3Section(backend="qwen_asr", device="cpu", cache_dir=str(tmp_path))
     p = patched(q).build_load_params()
     assert p.model_path == str(tmp_path / "Qwen/Qwen3-ASR-1.7B")
     assert p.aligner_path == str(tmp_path / "Qwen/Qwen3-ForcedAligner-0.6B")

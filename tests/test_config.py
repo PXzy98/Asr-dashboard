@@ -9,7 +9,7 @@ def test_defaults_match_spec():
     c = AppConfig()
     assert c.version == 1
     assert c.engine.default == "qwen3-local"
-    assert c.qwen3.variant == "1.7b" and c.qwen3.backend == "qwen_asr"
+    assert c.qwen3.variant == "1.7b" and c.qwen3.backend == "transformers"
     assert c.qwen3.max_inference_batch_size == 32 and c.qwen3.max_new_tokens == 1024
     assert c.qwen3.aligner.enabled and c.qwen3.aligner.device == "follow"
     assert c.segmentation.strategy == "hybrid" and c.segmentation.max_segment == 60

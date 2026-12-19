@@ -105,7 +105,7 @@ def list_cached(cache_dir: str | None = None) -> list[CachedModel]:
 
         info = scan_cache_dir(cache_dir or None)
         for repo in info.repos:
-            if repo.repo_id.startswith(("Qwen/Qwen3-ASR", "Qwen/Qwen3-ForcedAligner", "pyannote/", "microsoft/wavlm")):
+            if repo.repo_id.startswith(("CohereLabs/cohere-transcribe-2.0", "Qwen/Qwen3-ASR", "Qwen/Qwen3-ForcedAligner", "pyannote/", "microsoft/wavlm")):
                 found.append(CachedModel(repo.repo_id, str(repo.repo_path), repo.size_on_disk, "huggingface"))
     except Exception as e:  # noqa: BLE001
         log.debug("scan_cache_dir: %s", e)

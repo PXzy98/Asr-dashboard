@@ -142,7 +142,7 @@ def backend_status(name: str) -> BackendStatus:
     if name == "qwen_asr":
         v = _version("qwen-asr")
         if not v or importlib.util.find_spec("qwen_asr") is None:
-            return BackendStatus(False, "未安装 qwen-asr", "uv sync   （默认依赖组 qwen 即包含 qwen-asr）")
+            return BackendStatus(False, "未安装 qwen-asr", "uv sync --no-group hf --group qwen")
         tv = _version("transformers") or ""
         if tv and _ver_tuple(tv)[:1] >= (5,):
             return BackendStatus(False, f"qwen-asr 需要 transformers 4.57.x，当前为 {tv}",
@@ -164,9 +164,9 @@ def backend_status(name: str) -> BackendStatus:
         if not sys.platform.startswith("linux"):
             return BackendStatus(False, "vLLM 仅支持 Linux（Windows 请使用 WSL2）", "")
         if not _version("vllm"):
-            return BackendStatus(False, "未安装 vLLM", "uv sync --extra vllm")
+            return BackendStatus(False, "未安装 vLLM", "uv sync --no-group hf --extra vllm")
         if backend_status("qwen_asr").available is False:
-            return BackendStatus(False, "vLLM 后端通过 qwen-asr 调用，需同时安装 qwen-asr", "uv sync --extra vllm")
+            return BackendStatus(False, "vLLM 后端通过 qwen-asr 调用，需同时安装 qwen-asr", "uv sync --no-group hf --extra vllm")
         return BackendStatus(True, version=_version("vllm") or "")
     return BackendStatus(False, f"未知后端 {name}")
 

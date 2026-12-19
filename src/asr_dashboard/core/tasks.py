@@ -38,6 +38,13 @@ class TranscriptionWorker(QThread):
         self.token.cancel()
 
     def run(self) -> None:
+        try:
+            with self.services.model_session(self.engine_id):
+                self._execute()
+        except RuntimeError as exc:
+            self.failed.emit(str(exc), "")
+
+    def _execute(self) -> None:
         self.started_at = time.time()
         try:
             pipe = self.services.pipeline(self.engine_id, self.cfg)
@@ -94,6 +101,13 @@ class BatchWorker(QThread):
 
     def run(self) -> None:
         try:
+            with self.services.model_session(self.engine_id):
+                self._execute()
+        except RuntimeError as exc:
+            self.failed.emit(str(exc), "")
+
+    def _execute(self) -> None:
+        try:
             # models stay loaded for the whole batch
             pipe = self.services.pipeline(self.engine_id, self.cfg, keep_loaded=True)
             pipe.on_info = self.info.emit
@@ -119,9 +133,11 @@ class BatchWorker(QThread):
             self.runner = batchmod.BatchRunner(self.manifest, process, self.cfg.output.on_existing,
                                                self.cfg.batch.prevent_sleep, self.cfg.batch.oom_retry,
                                                engine.reduce_batch_size, cb)
-            self.runner.run()
-            if not getattr(engine, "cfg", None) or not engine.cfg.keep_loaded:  # type: ignore[attr-defined]
-                engine.unload()
+            try:
+                self.runner.run()
+            finally:
+                if not getattr(getattr(engine, "cfg", None), "keep_loaded", False):
+                    engine.unload()
             self.finished_batch.emit(self.manifest)
         except Exception as e:  # noqa: BLE001
             self.failed.emit(redact(str(e)), redact(traceback.format_exc()))

@@ -11,6 +11,7 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CheckBox,
+    ComboBox,
     HyperlinkButton,
     LineEdit,
     ListWidget,
@@ -29,6 +30,8 @@ from qfluentwidgets import FluentIcon as FIF
 from asr_dashboard.config import secrets as sec
 from asr_dashboard.config.schema import QWEN_LANGUAGES, AppConfig, Glossary
 from asr_dashboard.core.diarization import diarizen_backend, pyannote_backend
+from asr_dashboard.engines import registry
+from asr_dashboard.engines.cohere import CohereEngine, snapshot
 from asr_dashboard.engines.qwen3.engine import Qwen3LocalEngine
 from asr_dashboard.settings_fields import SettingField as F
 from asr_dashboard.ui.widgets.common import Card, Page, error, info, row, run_bg, success, warning
@@ -37,6 +40,7 @@ from asr_dashboard.ui.widgets.schema_form import SchemaForm
 APP_FIELDS = [
     F("output_dir", "输出目录", "path", "output"),
     F("temp_dir", "临时目录", "path", "", "留空使用系统临时目录"),
+    F("resume_local", "本地断点续转", "bool", True, "中断后用相同录音和识别设置重新开始，自动复用已完成的批次"),
     F("cleanup_temp", "任务结束后清理临时文件", "bool", True),
     F("theme", "主题", "enum", "system", choices=[("system", "跟随系统"), ("light", "亮色"), ("dark", "暗色")]),
     F("ui_language", "界面语言", "enum", "zh", "英文界面预留（重启生效）", choices=[("zh", "中文"), ("en", "English（预留）")]),
@@ -47,34 +51,35 @@ SEG_FIELDS = [
     F("min_segment", "最短（秒）", "float", 5, minimum=0.5, maximum=600),
     F("max_segment", "最长（秒）", "float", 60, "开启强制对齐时自动限制在 180 秒以内", minimum=5, maximum=1200),
     F("overlap", "块间重叠（秒）", "float", 0.5, minimum=0, maximum=10),
-    F("silence_threshold_db", "静音阈值（dB）", "float", -40, minimum=-90, maximum=0),
-    F("min_silence", "最短静音（秒）", "float", 0.3, minimum=0.05, maximum=5),
-    F("search_window", "切点搜索范围（±秒）", "float", 10, minimum=0, maximum=60),
+    F("silence_threshold_db", "静音阈值（dB）", "float", -40, minimum=-90, maximum=0, enabled_if={"strategy": "hybrid"}),
+    F("min_silence", "最短静音（秒）", "float", 0.3, minimum=0.05, maximum=5, enabled_if={"strategy": ["hybrid", "vad"]}),
+    F("search_window", "切点搜索范围（±秒）", "float", 10, minimum=0, maximum=60, enabled_if={"strategy": "hybrid"}),
     F("max_sentence_duration", "单句最长（秒）", "float", 15, "按词级时间戳重切句子时使用", minimum=2, maximum=120),
 ]
 DIAR_FIELDS = [
     F("enabled", "默认开启说话人分离", "bool", False),
     F("backend", "后端", "enum", "auto", "auto：pyannote → DiariZen → WavLM 兜底",
       choices=[("auto", "自动"), ("pyannote", "pyannote Community-1"), ("diarizen", "DiariZen"), ("embedding", "WavLM 兜底")]),
-    F("num_speakers", "说话人数（0=自动）", "int", 0, minimum=0, maximum=100),
-    F("min_speakers", "最少人数", "int", 1, minimum=1, maximum=100),
-    F("max_speakers", "最多人数", "int", 20, minimum=1, maximum=100),
+    F("num_speakers", "说话人数（0=自动）", "int", 0, minimum=0, maximum=100, enabled_if={"enabled": True}),
+    F("min_speakers", "最少人数", "int", 1, minimum=1, maximum=100, enabled_if={"enabled": True, "num_speakers": 0}),
+    F("max_speakers", "最多人数", "int", 20, minimum=1, maximum=100, enabled_if={"enabled": True, "num_speakers": 0}),
     F("device", "设备", "str", "follow", "follow = 跟随 Qwen3 设备；也可填 cpu / cuda:0"),
     F("min_turn_duration", "最短片段（秒）", "float", 0.3, "更短的片段并入相邻说话人", minimum=0, maximum=10),
     F("merge_gap_threshold", "合并间隔（秒）", "float", 0.5, "同一说话人间隔小于此值就合并", minimum=0, maximum=10),
     F("diarizen.model_id", "DiariZen 模型", "str", diarizen_backend.DEFAULT_MODEL),
     F("embedding.model", "兜底声纹模型", "str", "microsoft/wavlm-base-plus-sv", advanced=True),
-    F("embedding.clustering", "聚类方式", "enum", "agglomerative",
-      choices=[("agglomerative", "层次聚类"), ("spectral", "谱聚类")]),
-    F("embedding.similarity_threshold", "相似度阈值", "float", 0.7, minimum=0, maximum=1, step=0.05),
-    F("embedding.window", "窗口（秒）", "float", 1.5, minimum=0.5, maximum=10),
-    F("embedding.step", "步长（秒）", "float", 0.75, minimum=0.1, maximum=10),
+    F("embedding.clustering", "聚类方式", "enum", "adaptive", "自适应优先用较长语音估计人数，再为短片段匹配说话人",
+      choices=[("adaptive", "自适应（推荐）"), ("agglomerative", "层次聚类"), ("spectral", "谱聚类")]),
+    F("embedding.similarity_threshold", "相似度阈值", "float", 0.7, minimum=0, maximum=1, step=0.05,
+      enabled_if={"embedding.clustering": "agglomerative", "num_speakers": 0}),
+    F("embedding.window", "窗口（秒）", "float", 3.0, minimum=0.5, maximum=10),
+    F("embedding.step", "步长（秒）", "float", 0.5, minimum=0.1, maximum=10),
 ]
 VP_FIELDS = [
     F("enabled", "转录后自动识别身份", "bool", True),
     F("embedding_model", "声纹模型", "enum", "pyannote", "库内所有向量必须由同一模型生成；切换后请在声纹库页面重新计算",
       choices=[("pyannote", "pyannote Community-1 自带"), ("wavlm", "WavLM x-vector")]),
-    F("match_threshold", "匹配阈值", "float", 0.6, minimum=0, maximum=1, step=0.01),
+    F("match_threshold", "匹配阈值", "float", 0.6, minimum=0, maximum=1, step=0.01, enabled_if={"enabled": True}),
     F("auto_add_on_correction", "手动更正名字时默认加入声纹样本", "bool", False),
 ]
 TEXT_FIELDS = [
@@ -228,21 +233,27 @@ class SettingsPage(Page):
 
     # ------------------------------------------------------------------ qwen3
     def _qwen_section(self) -> None:
-        card = self._section("qwen3", "本地模型（Qwen3-ASR）", Qwen3LocalEngine.settings_schema(),
-                             "本地只提供 Qwen3-ASR-1.7B / 0.6B 两个识别模型，以及 Qwen3-ForcedAligner-0.6B 对齐器。")
+        card = Card("本地模型管理", "选择模型进行下载、预热或短音频测试。卸载会释放已加载的本地模型。")
+        self.body.addWidget(card)
+        self.model_choice = ComboBox()
+        for entry in registry.list_engines(self.services.cfg):
+            if entry.group == "local":
+                self.model_choice.addItem(entry.label, userData=entry.id)
+        card.lay.addLayout(row(BodyLabel("模型"), self.model_choice, None))
         self.dl_bar = ProgressBar()
         self.dl_bar.setRange(0, 1000)
         self.dl_label = CaptionLabel("")
         dl = PushButton(FIF.DOWNLOAD, "下载模型")
         dl.clicked.connect(self.download_models)
         warm = PushButton(FIF.SPEED_HIGH, "预热（加载到内存）")
-        warm.clicked.connect(self.prewarm)
+        warm.clicked.connect(lambda: self.prewarm())
         unload = PushButton(FIF.BROOM, "卸载并清理显存")
-        unload.clicked.connect(lambda: (self.services.unload_all(), success(self, "已卸载")))
+        unload.clicked.connect(self.unload_models)
+        test = PushButton(FIF.PLAY, "测试模型")
+        test.clicked.connect(lambda: self.prewarm(test=True))
         scan = PushButton(FIF.SEARCH, "查看缓存")
         scan.clicked.connect(self.scan_cache)
-        card.lay.addWidget(StrongBodyLabel("模型管理"))
-        card.lay.addLayout(row(dl, warm, unload, scan, None))
+        card.lay.addLayout(row(dl, warm, test, unload, None))
         card.lay.addWidget(self.dl_bar)
         card.lay.addWidget(self.dl_label)
         self.cache_list = ListWidget()
@@ -250,27 +261,70 @@ class SettingsPage(Page):
         del_btn = PushButton(FIF.DELETE, "删除选中缓存")
         del_btn.clicked.connect(self.delete_cache)
         card.lay.addWidget(self.cache_list)
-        card.lay.addLayout(row(del_btn, None))
+        open_dir = PushButton(FIF.FOLDER, "打开目录")
+        open_dir.clicked.connect(self.open_cached)
+        card.lay.addLayout(row(scan, open_dir, del_btn, None))
+        self._section("qwen3", "Qwen3-ASR 与共享设备设置", Qwen3LocalEngine.settings_schema(),
+                      "设备、精度及缓存目录也适用于 Cohere。")
+        self._section("cohere", "Cohere Transcribe 2", CohereEngine.settings_schema(),
+                      "内置词级时间戳始终开启，模型由 Hugging Face 下载。")
+
+    def open_cached(self):
+        index = self.cache_list.currentRow()
+        items = getattr(self, "_cache", [])
+        if 0 <= index < len(items):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(items[index].path))
+
+    def unload_models(self):
+        try:
+            with self.services.model_session():
+                self.services.unload_all()
+            self.dl_label.setText("已卸载本地模型")
+        except RuntimeError as exc:
+            warning(self, "操作失败", str(exc))
 
     def download_models(self) -> None:
         from asr_dashboard.engines.qwen3 import model_manager
 
         q = self.services.cfg.qwen3
-        if q.source == "local":
+        base, variant = registry.split_id(self.model_choice.currentData())
+        if base == registry.LOCAL_ID and q.source == "local":
             info(self, "模型来源为本地目录，无需下载")
             return
         self.dl_label.setText("开始下载…")
-        run_bg(lambda progress: model_manager.download(q.variant, q.backend, q.source, q.aligner.enabled,
-                                                       q.cache_dir or None, progress),
+        def download(progress):
+            if base == registry.COHERE_ID:
+                return [snapshot(variant, q.cache_dir, progress)]
+            return model_manager.download(variant, q.backend, q.source, q.aligner.enabled, q.cache_dir or None, progress)
+
+        run_bg(download,
                on_ok=lambda paths: (self.dl_label.setText("下载完成：" + "；".join(paths)), self.scan_cache()),
                on_err=lambda m, tb: (self.dl_label.setText(f"下载失败：{m}"), error(self, "下载失败", m)),
                on_progress=lambda f, m: (self.dl_bar.setValue(int(f * 1000)), self.dl_label.setText(m)), parent=self)
 
-    def prewarm(self) -> None:
-        eng = self.services.engine(f"qwen3-local:{self.services.cfg.qwen3.variant}")
-        self.dl_label.setText("正在加载模型…（日志中会打印最终的 from_pretrained 参数）")
-        run_bg(eng.load, on_ok=lambda _r: (self.dl_label.setText(f"模型已加载到 {eng.effective_device}"),
-                                           [warning(self, "提示", m) for m in eng.info_messages]),
+    def prewarm(self, test=False) -> None:
+        from asr_dashboard.core.audio import load_wav
+        from asr_dashboard.models import AudioChunk, CancelToken
+        from asr_dashboard.paths import resources_dir
+
+        eid = self.model_choice.currentData()
+        self.dl_label.setText("正在加载模型…")
+
+        def load():
+            with self.services.model_session():
+                eng = self.services.engine(eid)
+                eng.load()
+                msg = f"{eng.display_name} · {eng.effective_device}"
+                if test:
+                    wav = load_wav(resources_dir() / "test_speech.wav")
+                    chunk = AudioChunk(0, len(wav) / 16000, samples=wav)
+                    segments = eng.transcribe([chunk], "en", None, lambda *_: None, CancelToken())
+                    if not segments:
+                        raise RuntimeError("未识别出测试音频")
+                    msg += " · " + " ".join(s.text for s in segments)
+                return msg
+
+        run_bg(load, on_ok=self.dl_label.setText,
                on_err=lambda m, tb: (self.dl_label.setText(f"加载失败：{m}"), error(self, "加载失败", m)), parent=self)
 
     def scan_cache(self) -> None:
@@ -293,9 +347,13 @@ class SettingsPage(Page):
         r = self.cache_list.currentRow()
         items = getattr(self, "_cache", [])
         if 0 <= r < len(items) and MessageBox("删除缓存", f"删除 {items[r].repo_id}？", self.window()).exec():
-            self.services.unload_all()
-            model_manager.delete_cached(items[r])
-            self.scan_cache()
+            try:
+                with self.services.model_session():
+                    self.services.unload_all()
+                    model_manager.delete_cached(items[r])
+                self.scan_cache()
+            except (OSError, RuntimeError) as exc:
+                warning(self, "删除失败", str(exc))
 
     # ------------------------------------------------------------------ glossaries
     def _glossary_section(self) -> None:

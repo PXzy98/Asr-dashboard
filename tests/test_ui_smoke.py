@@ -30,14 +30,47 @@ def window(qtbot, services):
     return w
 
 
-def test_engine_dropdown_only_qwen_local_plus_api(window, services):
+def test_engine_dropdown_local_plus_api(window, services):
     combo = window.home.options.engine
     labels = [combo.itemText(i) for i in range(combo.count())]
-    assert labels == ["本地 · Qwen3-ASR 1.7B", "本地 · Qwen3-ASR 0.6B"]
+    assert labels == ["本地 · Qwen3-ASR 1.7B", "本地 · Qwen3-ASR 0.6B",
+                      "本地 · Cohere Transcribe 2 (2B)", "本地 · Cohere Transcribe 2 Nano"]
     services.config.update(lambda c: c.api_models.append(ApiModelConfig(id="g1", name="Groq")))
     window.refresh_all()
     labels = [combo.itemText(i) for i in range(combo.count())]
-    assert labels[-1] == "API · Groq" and len(labels) == 3
+    assert labels[-1] == "API · Groq" and len(labels) == 5
+
+
+def test_diarization_threshold_only_for_automatic_agglomerative(window):
+    form = window.settings.forms["diarization"]
+    threshold = form.widgets["embedding.similarity_threshold"]
+    assert form.values()["embedding"]["clustering"] == "adaptive"
+    assert not threshold.isEnabled()
+    form.widgets["embedding.clustering"].setCurrentIndex(1)
+    assert threshold.isEnabled()
+    form.widgets["num_speakers"].setValue(2)
+    assert not threshold.isEnabled()
+    form.widgets["num_speakers"].setValue(0)
+    form.widgets["embedding.clustering"].setCurrentIndex(2)
+    assert not threshold.isEnabled()
+
+
+def test_cohere_controls_preserve_qwen_preferences(window):
+    for options in (window.home.options, window.batch.options):
+        options.aligner.setChecked(False)
+        options.engine.setCurrentIndex(2)
+        assert options.aligner.isChecked() and not options.aligner.isEnabled()
+        assert not options.ctx_card.isEnabled() and options.language.count() == 15
+        options.cohere_mode.setCurrentIndex(1)
+        assert not options.fillers.isEnabled()
+        options.engine.setCurrentIndex(3)
+        assert options.build_config().cohere.variant == "nano"
+        assert options.build_config().cohere.mode == "clean"
+        options.engine.setCurrentIndex(0)
+        assert options.aligner.isEnabled() and not options.aligner.isChecked()
+        assert options.ctx_card.isEnabled() and options.fillers.isEnabled()
+        options.diar.setChecked(False)
+        assert not options.voiceprint.isEnabled() and not options.num_spk.isEnabled()
 
 
 def test_realtime_nav_disabled_until_validated(window, services):

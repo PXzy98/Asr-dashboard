@@ -18,6 +18,7 @@ import numpy as np
 from asr_dashboard.config.schema import AppConfig
 from asr_dashboard.core import audio as audiomod
 from asr_dashboard.core import segmentation as segm
+from asr_dashboard.core.checkpoint import Checkpoint
 from asr_dashboard.core.context import build_context
 from asr_dashboard.core.diarization import assign as dassign
 from asr_dashboard.core.diarization.base import DiarizeRequest, normalize_labels
@@ -134,6 +135,7 @@ class Pipeline:
             # 2. context ---------------------------------------------------------------
             gls = [g for g in (cfg.glossary(i) for i in req.glossary_ids) if g]
             ctx = build_context(cfg.qwen3.context, gls, req.task_context, cfg.qwen3.context_max_chars)
+            self.engine.warnings.clear()
             warnings += ctx.warnings
             context = ctx.text or None
             caps = self.engine.capabilities
@@ -177,7 +179,15 @@ class Pipeline:
             if cfg.output.streaming:
                 stream = StreamingWriter(out_dir, stem, cfg.output.formats, ExportOptions.from_config(cfg.output),
                                          overwrite=on_existing == "overwrite")
-            segments = self._recognize(chunks, bounds, context, step, cancel, stream)
+            checkpoint = None
+            if caps.is_local and cfg.app.resume_local and len(chunks) > 1:
+                checkpoint = Checkpoint(samples, self.engine, bounds, context, self._language(),
+                                        cfg.segmentation.max_sentence_duration)
+            segments = self._recognize(chunks, bounds, context, step, cancel, stream, checkpoint)
+            cancel.raise_if_cancelled()
+            if (caps.is_local and cfg.diarization.enabled and self.keep_engine_loaded is not True
+                    and not getattr(getattr(self.engine, "cfg", None), "keep_loaded", True)):
+                self.engine.unload()
             timings["识别"] = time.perf_counter() - t
             for w in self.engine.warnings:
                 if w not in warnings:
@@ -233,13 +243,15 @@ class Pipeline:
                                             on_existing))
             timings["导出"] = time.perf_counter() - t
             timings["总计"] = time.perf_counter() - t_all
+            if checkpoint:
+                checkpoint.clear()
             step("export", 1.0, "完成")
             return PipelineOutput(result, outputs, list(self.info_messages))
         finally:
             keep = self.keep_engine_loaded
             if keep is None:
                 keep = getattr(getattr(self.engine, "cfg", None), "keep_loaded", True)
-            if not keep:
+            if not keep and self.engine.is_loaded:
                 try:
                     self.engine.unload()
                 except Exception:  # noqa: BLE001
@@ -260,16 +272,21 @@ class Pipeline:
         bounds = segm.plan_chunks(samples, params, use_silero=self.use_silero, cancel=cancel)
         return segm.make_chunks(samples, bounds), bounds
 
-    def _recognize(self, chunks, bounds, context, step, cancel, stream) -> list[Segment]:
+    def _recognize(self, chunks, bounds, context, step, cancel, stream, checkpoint=None) -> list[Segment]:
         n = len(chunks)
         batch_size = getattr(self.engine, "batch_size", 8)
         group = batch_size if batch_size > 0 else max(1, n)
         local = self.engine.capabilities.is_local
-        per_chunk: list[list[Segment]] = [[] for _ in range(n)]
+        if checkpoint:
+            group = min(group, 4)
+        restored = checkpoint.restore(self.engine.warnings) if checkpoint else []
+        per_chunk: list[list[Segment]] = restored + [[] for _ in range(n - len(restored))]
         written = 0
-        done = 0
-        step("recognize", 0.0, f"识别 0/{n}")  # the first batch can take minutes; leave the "分段" label now
-        for g0 in range(0, n, group):
+        done = len(restored)
+        if done:
+            self._info(f"已恢复 {done}/{n} 个音频分段")
+        step("recognize", done / n, f"识别 {done}/{n}")
+        for g0 in range(done, n, group):
             cancel.raise_if_cancelled()
             part = chunks[g0:g0 + group]
 
@@ -282,7 +299,14 @@ class Pipeline:
             for s in segs:
                 idx = _chunk_index(s, part, g0)
                 per_chunk[idx].append(s)
+            cancel.raise_if_cancelled()
             done += len(part)
+            if checkpoint:
+                try:
+                    checkpoint.save(per_chunk[:done], self.engine.warnings)
+                except OSError as exc:
+                    self._info(f"断点写入失败，将继续识别：{exc}")
+                    checkpoint = None
             step("recognize", done / n, f"识别 {done}/{n}")
             if stream is not None:
                 merged = segm.dedup_chunk_segments([list(x) for x in per_chunk[:done]], bounds[:done])

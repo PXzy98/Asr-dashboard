@@ -62,7 +62,7 @@ class TransformersAligner(BaseAligner):
     def load(self, path, device, dtype, attn, cache_dir) -> dict:
         from transformers import AutoProcessor, Qwen3ASRForTokenClassification
 
-        kw: dict = {"dtype": torch_dtype(dtype), "device_map": device}
+        kw: dict = {"dtype": torch_dtype(dtype), "device_map": device, "use_kernels": False}
         if attn:
             kw["attn_implementation"] = attn
         if cache_dir:

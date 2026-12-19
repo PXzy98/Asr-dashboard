@@ -5,7 +5,7 @@ app: { output_dir: output, temp_dir: '', cleanup_temp: true, theme: system, ui_l
 engine: { default: qwen3-local }
 qwen3:
   variant: 1.7b
-  backend: qwen_asr
+  backend: transformers
   source: huggingface
   local_path: ''
   aligner_local_path: ''
@@ -37,8 +37,8 @@ diarization:
   merge_gap_threshold: 0.5
   pyannote: { model_dir: '' }
   diarizen: { model_id: 'BUT-FIT/diarizen-wavlm-large-s80-md-v2', env_dir: '', license_accepted: false }
-  embedding: { model: microsoft/wavlm-base-plus-sv, clustering: agglomerative,
-               similarity_threshold: 0.7, window: 1.5, step: 0.75 }
+  embedding: { model: microsoft/wavlm-base-plus-sv, clustering: adaptive,
+               similarity_threshold: 0.7, window: 3.0, step: 0.5 }
 voiceprint: { enabled: true, embedding_model: pyannote, match_threshold: 0.6, auto_add_on_correction: false }
 text: { merge_sentences: true, normalize_punctuation: true, remove_fillers: false,
         smart_capitalize: true, filler_words: { zh: [嗯, 啊, 呃, 那个, 就是], en: [um, uh, you know], ja: [えーと, あの] } }

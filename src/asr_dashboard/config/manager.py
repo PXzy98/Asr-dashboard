@@ -38,6 +38,12 @@ class ConfigManager:
         else:
             log.info("配置文件 %s 不存在，使用默认配置", self.path)
         cfg, self.problems = load_config(data)
+        if cfg.qwen3.backend == "qwen_asr" and cfg.qwen3.source == "huggingface":
+            from asr_dashboard.engines.qwen3.common import backend_status
+
+            if not backend_status("qwen_asr").available and backend_status("transformers").available:
+                cfg.qwen3.backend = "transformers"
+                log.info("已为旧版 Hugging Face 配置选择原生 Transformers 和 -hf 权重")
         names = [sec.LLM_KEY, sec.REALTIME_KEY, sec.HF_TOKEN] + [sec.api_key_name(m.id) for m in cfg.api_models]
         try:
             self.secrets.preload(names)

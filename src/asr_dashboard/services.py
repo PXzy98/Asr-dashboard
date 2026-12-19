@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from contextlib import contextmanager
 
 from asr_dashboard.config import secrets as sec
 from asr_dashboard.config.manager import ConfigManager
@@ -26,6 +27,19 @@ class Services:
         self._embedders: dict[tuple, object] = {}
         self._vp_store = None
         self._lock = threading.RLock()
+        self._model_lock = threading.RLock()
+
+    @contextmanager
+    def model_session(self, engine_id=None):
+        if engine_id and registry.split_id(engine_id)[0] not in (registry.LOCAL_ID, registry.COHERE_ID):
+            yield
+            return
+        if not self._model_lock.acquire(blocking=False):
+            raise RuntimeError("本地模型正在使用，请等待当前任务完成")
+        try:
+            yield
+        finally:
+            self._model_lock.release()
 
     @property
     def cfg(self) -> AppConfig:
@@ -37,6 +51,22 @@ class Services:
         cfg = cfg or self.cfg
         base, variant = registry.split_id(engine_id)
         with self._lock:
+            if base in (registry.LOCAL_ID, registry.COHERE_ID):
+                for other in list(self._engines):
+                    if other != base:
+                        self._engines.pop(other).unload()
+            if base == registry.COHERE_ID:
+                candidate = registry.create_engine(engine_id, cfg)
+                old = self._engines.get(base)
+                if old is not None:
+                    if old.load_key() == candidate.load_key():
+                        old.cfg = candidate.cfg
+                        old.batch_size = candidate.batch_size
+                        old.sentence_max_duration = candidate.sentence_max_duration
+                        return old
+                    old.unload()
+                self._engines[base] = candidate
+                return candidate
             if base == registry.LOCAL_ID:
                 eng = self._engines.get(base)
                 q = cfg.qwen3.model_copy(deep=True)

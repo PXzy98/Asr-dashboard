@@ -23,6 +23,7 @@ from qfluentwidgets import FluentIcon as FIF
 from asr_dashboard.config import secrets as sec
 from asr_dashboard.config.schema import QWEN_LANGUAGES, AppConfig
 from asr_dashboard.engines import registry
+from asr_dashboard.engines.cohere import LANGUAGES
 from asr_dashboard.ui.widgets.common import Card, row, zh_switch
 from asr_dashboard.ui.widgets.schema_form import SchemaForm
 
@@ -42,9 +43,12 @@ class EngineSettingsDialog(QDialog):
         cfg = services.cfg
         base, variant = registry.split_id(engine_id)
         lay = QVBoxLayout(self)
-        lay.addWidget(SubtitleLabel("本地 Qwen3-ASR 设置" if base == registry.LOCAL_ID else "API 模型设置"))
+        titles = {registry.LOCAL_ID: "本地 Qwen3-ASR 设置", registry.COHERE_ID: "本地 Cohere Transcribe 2 设置"}
+        lay.addWidget(SubtitleLabel(titles.get(base, "API 模型设置")))
         fields = registry.settings_schema(engine_id, cfg)
-        if base == registry.LOCAL_ID:
+        if base == registry.COHERE_ID:
+            values = cfg.cohere.model_dump()
+        elif base == registry.LOCAL_ID:
             values = cfg.qwen3.model_dump(mode="json")
             if variant:
                 values["variant"] = variant
@@ -79,7 +83,9 @@ class EngineSettingsDialog(QDialog):
         base, _ = registry.split_id(self.engine_id)
 
         def mut(c: AppConfig) -> None:
-            if base == registry.LOCAL_ID:
+            if base == registry.COHERE_ID:
+                c.cohere = type(c.cohere).model_validate({**c.cohere.model_dump(), **vals})
+            elif base == registry.LOCAL_ID:
                 merged = c.qwen3.model_dump()
                 _deep_update(merged, vals)
                 c.qwen3 = type(c.qwen3).model_validate(merged)
@@ -162,6 +168,9 @@ class TaskOptions(QWidget):
         self.num_spk.setSpecialValueText("自动")
         self.voiceprint = zh_switch(SwitchButton())
         self.aligner = zh_switch(SwitchButton())
+        self.cohere_mode = ComboBox()
+        self.cohere_mode.addItem("逐字", userData="verbatim")
+        self.cohere_mode.addItem("精简", userData="clean")
         self.seg = ComboBox()
         for v, t in [("hybrid", "混合（默认）"), ("vad", "VAD"), ("duration", "固定时长")]:
             self.seg.addItem(t, userData=v)
@@ -173,6 +182,10 @@ class TaskOptions(QWidget):
                  ("合并为连贯文本", self.merge), ("去口头禅", self.fillers)]
         if show_streaming:
             items.append(("实时流式写入", self.streaming))
+        items.append(("Cohere 转录模式", self.cohere_mode))
+        self.diar.checkedChanged.connect(self._dependencies)
+        self.cohere_mode.currentIndexChanged.connect(self._dependencies)
+        self._cohere = False
         for i, (label, w) in enumerate(items):
             grid.addWidget(BodyLabel(label), i // 3, (i % 3) * 2)
             grid.addWidget(w, i // 3, (i % 3) * 2 + 1)
@@ -223,7 +236,9 @@ class TaskOptions(QWidget):
         self.diar_backend.setCurrentIndex(max(0, [self.diar_backend.itemData(i) for i in range(self.diar_backend.count())].index(d.backend)))
         self.num_spk.setValue(d.num_speakers)
         self.voiceprint.setChecked(cfg.voiceprint.enabled)
-        self.aligner.setChecked(cfg.qwen3.aligner.enabled)
+        self._qwen_alignment = cfg.qwen3.aligner.enabled
+        self.aligner.setChecked(self._qwen_alignment)
+        self.cohere_mode.setCurrentIndex(int(cfg.cohere.mode == "clean"))
         self.seg.setCurrentIndex([self.seg.itemData(i) for i in range(self.seg.count())].index(cfg.segmentation.strategy))
         self.merge.setChecked(cfg.text.merge_sentences)
         self.fillers.setChecked(cfg.text.remove_fillers)
@@ -239,12 +254,22 @@ class TaskOptions(QWidget):
             return
         base, _ = registry.split_id(eid)
         local = base == registry.LOCAL_ID
+        if not self._cohere:
+            self._qwen_alignment = self.aligner.isChecked()
+        self._cohere = base == registry.COHERE_ID
+        self.aligner.setChecked(self._cohere or self._qwen_alignment)
+        self.cohere_mode.setEnabled(self._cohere)
+        self.cohere_mode.setToolTip("" if self._cohere else "仅 Cohere 支持原生转录模式")
+        self._dependencies()
         cfg = self.services.cfg
         cur_lang = None if local and use_config_language else self.language.currentData()
         cur_lang = cur_lang or (cfg.qwen3.language if local else "auto")
         self.language.clear()
         self.language.addItem("自动识别", userData="auto")
-        if local:
+        if self._cohere:
+            for c in LANGUAGES:
+                self.language.addItem(f"{QWEN_LANGUAGES[c]} ({c})", userData=c)
+        elif local:
             for c, n in QWEN_LANGUAGES.items():
                 self.language.addItem(f"{n} ({c})", userData=c)
         else:
@@ -255,14 +280,28 @@ class TaskOptions(QWidget):
                 cur_lang = m.language
         idx = next((i for i in range(self.language.count()) if self.language.itemData(i) == cur_lang), 0)
         self.language.setCurrentIndex(idx)
-        self.dialect_hint.setVisible(local)
+        self.dialect_hint.setVisible(local or self._cohere)
+        self.dialect_hint.setText("Cohere 内置词级时间戳，已自动启用。当前模型不支持热词。"
+                                  if self._cohere else "另支持 22 种中文方言，由模型自动识别，无需选择")
         self.aligner.setEnabled(local)
         self.aligner.setToolTip("" if local else "API 引擎不支持本地强制对齐")
         m = None if local else cfg.api_model(base)
         ctx_ok = local or (m is not None and m.supports_context)
         self.ctx_card.setEnabled(ctx_ok)
         self.ctx_card.setToolTip("" if ctx_ok else "当前 API 模型未开启“支持上下文提示”")
+        if self._cohere:
+            self.aligner.setToolTip("使用模型内置时间戳，无需加载独立对齐器")
+            self.ctx_card.setEnabled(False)
+            self.ctx_card.setToolTip("Cohere 不支持热词和词库")
         self.engine_changed.emit(eid)
+
+    def _dependencies(self, *_):
+        for control in (self.diar_backend, self.num_spk, self.voiceprint):
+            control.setEnabled(self.diar.isChecked())
+            control.setToolTip("" if self.diar.isChecked() else "请先开启说话人分离")
+        clean = self._cohere and self.cohere_mode.currentData() == "clean"
+        self.fillers.setEnabled(not clean)
+        self.fillers.setToolTip("精简模式已去除口头禅" if clean else "")
 
     def open_engine_settings(self) -> None:
         eid = self.engine.currentData()
@@ -276,6 +315,8 @@ class TaskOptions(QWidget):
         return self.engine.currentData()
 
     def selected_glossaries(self) -> list[str]:
+        if self._cohere:
+            return []
         return [gid for gid, cb in self.glossary_checks.items() if cb.isChecked()]
 
     def build_config(self) -> AppConfig:
@@ -284,14 +325,19 @@ class TaskOptions(QWidget):
         cfg.diarization.enabled = self.diar.isChecked()
         cfg.diarization.backend = self.diar_backend.currentData()
         cfg.diarization.num_speakers = self.num_spk.value()
-        cfg.voiceprint.enabled = self.voiceprint.isChecked()
-        cfg.qwen3.aligner.enabled = self.aligner.isChecked()
-        _, variant = registry.split_id(self.engine_id())
-        if variant:
+        cfg.voiceprint.enabled = self.diar.isChecked() and self.voiceprint.isChecked()
+        base, variant = registry.split_id(self.engine_id())
+        if self._cohere:
+            cfg.cohere.variant = variant or cfg.cohere.variant
+            cfg.cohere.mode = self.cohere_mode.currentData()
+            cfg.qwen3.context = ""
+        elif base == registry.LOCAL_ID:
+            cfg.qwen3.aligner.enabled = self.aligner.isChecked()
+        if base == registry.LOCAL_ID and variant:
             cfg.qwen3.variant = variant
         cfg.segmentation.strategy = self.seg.currentData()
         cfg.text.merge_sentences = self.merge.isChecked()
-        cfg.text.remove_fillers = self.fillers.isChecked()
+        cfg.text.remove_fillers = self.fillers.isChecked() and not (self._cohere and cfg.cohere.mode == "clean")
         cfg.output.streaming = self.streaming.isChecked()
         cfg.output.formats = [k for k, cb in self.formats.items() if cb.isChecked()] or ["srt"]
         return cfg
@@ -302,6 +348,8 @@ class TaskOptions(QWidget):
     def copy_from(self, other: TaskOptions) -> None:
         self.engine.setCurrentIndex(other.engine.currentIndex())
         self.language.setCurrentIndex(other.language.currentIndex())
+        self.cohere_mode.setCurrentIndex(other.cohere_mode.currentIndex())
+        self._qwen_alignment = other._qwen_alignment
         self.context.setPlainText(other.context.toPlainText())
         for gid, cb in self.glossary_checks.items():
             if gid in other.glossary_checks:

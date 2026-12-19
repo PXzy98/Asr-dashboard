@@ -31,7 +31,8 @@ class TransformersBackend(Qwen3Backend):
         import torch
         from transformers import AutoProcessor, Qwen3ASRForConditionalGeneration
 
-        kw: dict = {"dtype": torch_dtype(p.dtype), "device_map": p.device}
+        # Avoid fetching optional Hub kernels when loading cached models offline.
+        kw: dict = {"dtype": torch_dtype(p.dtype), "device_map": p.device, "use_kernels": False}
         if p.attn_implementation:
             kw["attn_implementation"] = p.attn_implementation
         if p.cache_dir:

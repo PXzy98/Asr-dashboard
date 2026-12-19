@@ -172,6 +172,7 @@ class BatchPage(Page):
     # ------------------------------------------------------------------ running
     def _settings_snapshot(self, cfg) -> dict:
         return {"engine": self.options.engine_id(), "formats": cfg.output.formats, "language": self.options.language_code(),
+                "cohere": cfg.cohere.model_dump(mode="json"),
                 "qwen3": cfg.qwen3.model_dump(mode="json"), "segmentation": cfg.segmentation.model_dump(mode="json"),
                 "diarization": cfg.diarization.model_dump(mode="json"), "voiceprint": cfg.voiceprint.model_dump(mode="json"),
                 "text": cfg.text.model_dump(mode="json"), "llm_active": cfg.llm_active,
@@ -200,7 +201,7 @@ class BatchPage(Page):
             from asr_dashboard.config.schema import AppConfig
 
             data = cfg.model_dump()
-            for k in ("qwen3", "segmentation", "diarization", "voiceprint", "text"):
+            for k in ("qwen3", "cohere", "segmentation", "diarization", "voiceprint", "text"):
                 if k in st:
                     data[k] = st[k]
             data["output"]["formats"] = st.get("formats", cfg.output.formats)

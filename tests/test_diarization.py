@@ -87,13 +87,38 @@ def _blobs(n_per, dims=16, k=3, seed=0):
     return x, y
 
 
-@pytest.mark.parametrize("method", ["agglomerative", "spectral"])
+@pytest.mark.parametrize("method", ["adaptive", "agglomerative", "spectral"])
 def test_clustering_estimates_count(method):
     x, y = _blobs(20)
     labels = cluster_embeddings(x, 0, 1, 10, method=method, threshold=0.5)
     assert len(set(labels)) == 3
     labels = cluster_embeddings(x, 2, method=method)
     assert len(set(labels)) == 2
+
+
+def test_adaptive_ignores_short_outliers_and_recovers_similar_voices():
+    a, b, noise = [1, 0, 0], [0.82, 0.57, 0], [0, 0, 1]
+    x = np.array([a] * 10 + [b] * 10 + [noise] * 3)
+    labels = cluster_embeddings(x, durations=np.array([3] * 20 + [0.6] * 3))
+    assert len(set(labels)) == 2
+    assert labels[0] != labels[10]
+    assert len(set(cluster_embeddings(x, max_speakers=1))) == 1
+
+
+def test_adaptive_single_voice_and_forced_count():
+    x = np.array([[1, 0]] * 12 + [[0.96, 0.28]] * 12)
+    assert len(set(cluster_embeddings(x))) == 1
+    assert len(set(cluster_embeddings(x, min_speakers=2))) == 2
+    assert len(set(cluster_embeddings(x, num_speakers=2))) == 2
+    assert len(set(cluster_embeddings(x[:2], num_speakers=5))) == 2
+
+
+def test_adaptive_fragment_smoothing_respects_pauses():
+    from asr_dashboard.core.diarization.embedding_backend import _smooth_fragments
+
+    labels = np.array([0, 1, 0, 1, 0])
+    times = [(0, 3), (3.2, 4), (4.2, 7), (10, 11), (11, 14)]
+    assert _smooth_fragments(times, labels).tolist() == [0, 0, 0, 1, 0]
 
 
 def test_embedding_diarizer_with_fake_embedder():

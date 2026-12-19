@@ -61,9 +61,52 @@ def _l2(x: np.ndarray) -> np.ndarray:
     return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-9)
 
 
+def _adaptive_labels(emb: np.ndarray, low: int, high: int, durations: np.ndarray | None) -> np.ndarray:
+    """Fit Ward partitions on representative speech, then classify every window."""
+    from scipy.cluster.hierarchy import cut_tree, linkage
+    from sklearn.metrics import silhouette_score
+
+    if high == 1:
+        return np.zeros(len(emb), dtype=int)
+    idx = np.arange(len(emb))
+    if durations is not None:
+        # Short VAD fragments often cluster by noise or phoneme instead of voice.
+        reliable = idx[durations >= min(2.0, durations.max() * 0.8)]
+        if len(reliable) >= max(6, 2 * low):
+            idx = reliable
+    # Bound the quadratic distance matrix even for multi-hour recordings.
+    limit = max(768, low)
+    if len(idx) > limit:
+        idx = idx[np.linspace(0, len(idx) - 1, limit, dtype=int)]
+    x = emb[idx]
+    high = min(high, len(x))
+    counts = np.arange(low, high + 1)
+    cuts = cut_tree(linkage(x, method="ward"), n_clusters=counts)
+    best_score = 0.25
+    chosen = cuts[:, 0]
+    for k, labels in zip(counts, cuts.T, strict=True):
+        if k == 1 or k == len(x) or low == high:
+            continue
+        if np.bincount(labels).min() < 2:
+            continue
+        centers = _l2(np.array([x[labels == i].mean(0) for i in range(k)]))
+        # A single voice can split cleanly by volume. Require distinct centroids too.
+        if (centers @ centers.T)[np.triu_indices(k, 1)].max() >= 0.88:
+            continue
+        score = silhouette_score(x, labels, metric="cosine")
+        if score > best_score:
+            chosen, best_score = labels, score
+    centers = _l2(np.array([x[chosen == i].mean(0) for i in np.unique(chosen)]))
+    result = (emb @ centers.T).argmax(axis=1)
+    if len(np.unique(result)) < low:
+        result[idx] = chosen
+    return result
+
+
 def cluster_embeddings(emb: np.ndarray, num_speakers: int = 0, min_speakers: int = 1, max_speakers: int = 20,
-                       method: str = "agglomerative", threshold: float = 0.7) -> np.ndarray:
-    """Return a label per row. With num_speakers=0 the count is estimated (cosine-similarity threshold)."""
+                       method: str = "adaptive", threshold: float = 0.7,
+                       durations: np.ndarray | None = None) -> np.ndarray:
+    """Return a label per row. With num_speakers=0 the selected method estimates the count."""
     n = len(emb)
     if n == 0:
         return np.zeros(0, dtype=int)
@@ -72,6 +115,12 @@ def cluster_embeddings(emb: np.ndarray, num_speakers: int = 0, min_speakers: int
     emb = _l2(emb.astype(np.float64))
     max_k = max(1, min(max_speakers, n))
     min_k = max(1, min(min_speakers, max_k))
+    if num_speakers > 0:
+        min_k = max_k = min(num_speakers, n)
+    if min_k == n:
+        return np.arange(n)
+    if method == "adaptive":
+        return _adaptive_labels(emb, min_k, max_k, durations)
     if method == "spectral":
         from sklearn.cluster import SpectralClustering
 
@@ -105,6 +154,20 @@ def _eigengap(aff: np.ndarray, min_k: int, max_k: int) -> int:
     return max(min_k, min(k, max_k))
 
 
+def _smooth_fragments(times: list[tuple[float, float]], labels: np.ndarray) -> np.ndarray:
+    """Bridge isolated short VAD fragments between nearby, longer matching turns."""
+    result = labels.copy()
+    for i in range(1, len(labels) - 1):
+        a, b = times[i]
+        left, right = times[i - 1], times[i + 1]
+        support = left[1] - left[0] + right[1] - right[0]
+        if (b - a < 1.5 and labels[i - 1] == labels[i + 1]
+                and support >= 3.0 and min(left[1] - left[0], right[1] - right[0]) >= 1.0
+                and a - left[1] <= 1.0 and right[0] - b <= 1.0):
+            result[i] = labels[i - 1]
+    return result
+
+
 def windows_to_turns(times: list[tuple[float, float]], labels: np.ndarray) -> list[SpeakerTurn]:
     """Each window votes for its centre region; consecutive same-label windows become one turn."""
     turns: list[SpeakerTurn] = []
@@ -123,8 +186,8 @@ class EmbeddingDiarizer(BaseDiarizer):
     name = "embedding"
     display_name = "WavLM 声纹聚类（兜底）"
 
-    def __init__(self, model_id: str, device: str = "cpu", clustering: str = "agglomerative",
-                 threshold: float = 0.7, window: float = 1.5, step: float = 0.75,
+    def __init__(self, model_id: str, device: str = "cpu", clustering: str = "adaptive",
+                 threshold: float = 0.7, window: float = 3.0, step: float = 0.5,
                  embed_fn: EmbedFn | None = None, use_silero: bool = True) -> None:
         self.embedder = embed_fn or WavLMEmbedder(model_id, device)
         self.clustering = clustering
@@ -167,7 +230,11 @@ class EmbeddingDiarizer(BaseDiarizer):
             progress(min(0.9, (i + 64) / len(clips) * 0.9), f"提取声纹 {min(i + 64, len(clips))}/{len(clips)}")
         emb = np.concatenate(embs, axis=0)
         labels = cluster_embeddings(emb, req.num_speakers, req.min_speakers, req.max_speakers,
-                                    self.clustering, self.threshold)
+                                    self.clustering, self.threshold, np.array([b - a for a, b in times]))
+        if self.clustering == "adaptive":
+            smoothed = _smooth_fragments(times, labels)
+            if len(set(smoothed)) == len(set(labels)):
+                labels = smoothed
         turns = windows_to_turns(times, labels)
         cents = {f"S{int(lab)}": _l2(emb[labels == lab].mean(axis=0)).astype(np.float32) for lab in set(labels)}
         progress(1.0, "聚类完成")

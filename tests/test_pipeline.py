@@ -79,6 +79,30 @@ def test_recognize_stage_reported_before_first_batch(tmp_path):
     assert stages.index("recognize") < stages.index("<engine>")
 
 
+def test_resume_local_after_interruption(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASR_DASHBOARD_HOME", str(tmp_path))
+    src = make_audio(tmp_path / "resume.wav")
+    cfg = cfg_for(tmp_path)
+    eng = FakeEngine(words=True)
+    eng.batch_size = 1
+    seen = []
+
+    def recognize(chunk):
+        seen.append(chunk.index)
+        if seen == [0, 1]:
+            raise CancelledError()
+        return f"segment {chunk.index}."
+
+    eng.script = recognize
+    pipe = Pipeline(cfg, eng, use_silero=False)
+    with pytest.raises(CancelledError):
+        pipe.run(TaskRequest(str(src)))
+    result = pipe.run(TaskRequest(str(src)))
+    assert seen == [0, 1, 1, 2]
+    assert len(result.result.segments) == 3 and result.result.segments[0].words
+    assert not list((tmp_path / "checkpoints").glob("*.json"))
+
+
 def test_full_pipeline_fake_engine(tmp_path):
     src = make_audio(tmp_path / "talk.wav")
     eng = FakeEngine(script=lambda c: f"chunk {c.index} says hello.")

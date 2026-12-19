@@ -14,6 +14,7 @@ from asr_dashboard.engines.base import BaseASREngine
 from asr_dashboard.settings_fields import SettingField
 
 LOCAL_ID = "qwen3-local"
+COHERE_ID = "cohere-local"
 
 
 @dataclass
@@ -27,12 +28,18 @@ class EngineEntry:
 def list_engines(cfg: AppConfig) -> list[EngineEntry]:
     out = [EngineEntry(f"{LOCAL_ID}:1.7b", "Qwen3-ASR 1.7B", "local", "1.7b"),
            EngineEntry(f"{LOCAL_ID}:0.6b", "Qwen3-ASR 0.6B", "local", "0.6b")]
+    out.extend([
+        EngineEntry("cohere-local:2b", "Cohere Transcribe 2 (2B)", "local", "2b"),
+        EngineEntry("cohere-local:nano", "Cohere Transcribe 2 Nano", "local", "nano"),
+    ])
     for m in cfg.api_models:
         out.append(EngineEntry(m.id, m.name, "api"))
     return out
 
 
 def split_id(engine_id: str) -> tuple[str, str | None]:
+    if engine_id in (COHERE_ID, "cohere-local:2b", "cohere-local:nano"):
+        return COHERE_ID, engine_id.partition(":")[2] or None
     if engine_id.startswith(LOCAL_ID):
         _, _, var = engine_id.partition(":")
         return LOCAL_ID, var or None
@@ -41,6 +48,10 @@ def split_id(engine_id: str) -> tuple[str, str | None]:
 
 def settings_schema(engine_id: str, cfg: AppConfig) -> list[SettingField]:
     base, _ = split_id(engine_id)
+    if base == COHERE_ID:
+        from asr_dashboard.engines.cohere import CohereEngine
+
+        return CohereEngine.settings_schema()
     if base == LOCAL_ID:
         from asr_dashboard.engines.qwen3.engine import Qwen3LocalEngine
 
@@ -55,6 +66,10 @@ def settings_schema(engine_id: str, cfg: AppConfig) -> list[SettingField]:
 
 def create_engine(engine_id: str, cfg: AppConfig, secrets=None) -> BaseASREngine:
     base, variant = split_id(engine_id)
+    if base == COHERE_ID:
+        from asr_dashboard.engines.cohere import CohereEngine
+
+        return CohereEngine(cfg, variant or cfg.cohere.variant)
     if base == LOCAL_ID:
         from asr_dashboard.engines.qwen3.engine import Qwen3LocalEngine
 

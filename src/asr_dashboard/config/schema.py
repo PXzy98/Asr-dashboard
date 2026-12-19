@@ -39,6 +39,7 @@ class AppSection(_Base):
     output_dir: str = "output"
     temp_dir: str = ""
     cleanup_temp: bool = True
+    resume_local: bool = True
     theme: Literal["system", "light", "dark"] = "system"
     ui_language: Literal["zh", "en"] = "zh"
 
@@ -56,7 +57,7 @@ class AlignerSection(_Base):
 
 class Qwen3Section(_Base):
     variant: Literal["1.7b", "0.6b"] = "1.7b"
-    backend: Literal["qwen_asr", "transformers", "vllm"] = "qwen_asr"
+    backend: Literal["qwen_asr", "transformers", "vllm"] = "transformers"
     source: Literal["huggingface", "modelscope", "local"] = "huggingface"
     local_path: str = ""
     aligner_local_path: str = ""
@@ -135,10 +136,10 @@ class DiarizenSection(_Base):
 
 class EmbeddingDiarSection(_Base):
     model: str = "microsoft/wavlm-base-plus-sv"
-    clustering: Literal["agglomerative", "spectral"] = "agglomerative"
+    clustering: Literal["adaptive", "agglomerative", "spectral"] = "adaptive"
     similarity_threshold: float = Field(0.7, ge=0.0, le=1.0)
-    window: float = Field(1.5, ge=0.5, le=10)
-    step: float = Field(0.75, ge=0.1, le=10)
+    window: float = Field(3.0, ge=0.5, le=10)
+    step: float = Field(0.5, ge=0.1, le=10)
 
 
 class DiarizationSection(_Base):
@@ -267,7 +268,15 @@ class LoggingSection(_Base):
     backup_count: int = Field(5, ge=0, le=100)
 
 
+class CohereSection(_Base):
+    variant: Literal["2b", "nano"] = "2b"
+    mode: Literal["verbatim", "clean"] = "verbatim"
+    max_inference_batch_size: int = Field(default=4, ge=1, le=32)
+    keep_loaded: bool = False
+
+
 class AppConfig(_Base):
+    cohere: CohereSection = Field(default_factory=CohereSection)
     version: int = CONFIG_VERSION
     app: AppSection = Field(default_factory=AppSection)
     engine: EngineSection = Field(default_factory=EngineSection)
